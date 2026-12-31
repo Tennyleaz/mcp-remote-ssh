@@ -11,7 +11,7 @@ from loguru import logger
 
 from mcp_remote_ssh.models import ForwardInfo
 from mcp_remote_ssh.server import mcp
-from mcp_remote_ssh.server.helpers import MUTATING, OPEN_WORLD, READ_ONLY, get_connected_session, get_session
+from mcp_remote_ssh.server.helpers import MUTATING, OPEN_WORLD, READ_ONLY, get_connected_session, resolve_session
 from mcp_remote_ssh.session import PortForward
 
 
@@ -91,8 +91,8 @@ def _proxy_data(sock: socket.socket, channel, stop_event: threading.Event) -> No
 @mcp.tool(annotations=OPEN_WORLD)
 async def ssh_forward_port(
     ctx: Context,
-    session_id: str,
     remote_port: int,
+    session_id: str | None = None,
     local_port: int = 0,
     remote_host: str = 'localhost',
 ) -> ForwardInfo:
@@ -102,7 +102,8 @@ async def ssh_forward_port(
     If local_port is 0, a random available port is chosen.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
         remote_port: Port on the remote side to forward to.
         local_port: Local port to listen on (0 = auto-assign).
         remote_host: Host on the remote side (default: localhost, i.e. the SSH server itself).
@@ -110,7 +111,7 @@ async def ssh_forward_port(
     Returns:
         ForwardInfo with forward_id, local_port, remote_host, and remote_port.
     """
-    session = get_connected_session(ctx, session_id)
+    session = await get_connected_session(ctx, session_id)
 
     transport = session.client.get_transport()
 
@@ -136,36 +137,40 @@ async def ssh_forward_port(
     t.start()
 
     session._forwards[fwd.forward_id] = fwd
-    logger.info(f'[{session_id}] Port forward {fwd.forward_id}: 127.0.0.1:{local_port} -> {remote_host}:{remote_port}')
+    logger.info(
+        f'[{session.session_id}] Port forward {fwd.forward_id}: 127.0.0.1:{local_port} -> {remote_host}:{remote_port}'
+    )
     return ForwardInfo(**fwd.summary())
 
 
 @mcp.tool(annotations=READ_ONLY)
-async def ssh_list_forwards(ctx: Context, session_id: str) -> list[ForwardInfo]:
+async def ssh_list_forwards(ctx: Context, session_id: str | None = None) -> list[ForwardInfo]:
     """List all active port forwards for an SSH session.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
 
     Returns:
         List of ForwardInfo objects.
     """
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
     return [ForwardInfo(**f.summary()) for f in session._forwards.values()]
 
 
 @mcp.tool(annotations=MUTATING)
-async def ssh_close_forward(ctx: Context, session_id: str, forward_id: str) -> str:
+async def ssh_close_forward(ctx: Context, forward_id: str, session_id: str | None = None) -> str:
     """Close a specific port forward.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
         forward_id: The forward ID returned by ssh_forward_port.
 
     Returns:
         Confirmation message.
     """
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
     fwd = session._forwards.pop(forward_id, None)
     if fwd is None:
         active = ', '.join(session._forwards.keys()) or 'none'
@@ -174,5 +179,5 @@ async def ssh_close_forward(ctx: Context, session_id: str, forward_id: str) -> s
 
     fwd.stop()
 
-    logger.info(f'[{session_id}] Closed forward {forward_id} (127.0.0.1:{fwd.local_port})')
+    logger.info(f'[{session.session_id}] Closed forward {forward_id} (127.0.0.1:{fwd.local_port})')
     return f'Closed forward {forward_id} (127.0.0.1:{fwd.local_port} -> {fwd.remote_host}:{fwd.remote_port})'

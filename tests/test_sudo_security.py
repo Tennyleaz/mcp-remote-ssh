@@ -50,7 +50,7 @@ class TestSudoPasswordCommandLine:
     async def test_password_absent_from_remote_command(self, session, mock_ctx):
         """The command string sent to exec_command must not contain the password."""
         _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         cmd = session.client.exec_command.call_args[0][0]
         assert PASSWORD not in cmd
         assert 'echo' not in cmd  # no `echo <pw> |` pipe
@@ -60,14 +60,14 @@ class TestSudoPasswordCommandLine:
     async def test_password_written_to_stdin(self, session, mock_ctx):
         """sudo -S must receive the password on the channel's stdin."""
         stdin = _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         stdin.write.assert_called_once_with(PASSWORD + '\n')
         stdin.channel.shutdown_write.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_passwordless_sudo_writes_no_stdin(self, session, mock_ctx):
         stdin = _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami')
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id)
         stdin.write.assert_not_called()
         cmd = session.client.exec_command.call_args[0][0]
         assert cmd == 'sudo -E whoami'
@@ -80,7 +80,7 @@ class TestSudoPasswordWithSecrets:
         as the final stdin line for sudo -S, never inside the exec line."""
         session._secrets = {'TOKEN': 'tok-abc123'}
         stdin = _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         cmd = session.client.exec_command.call_args[0][0]
         assert cmd == 'bash'
         script = stdin.write.call_args[0][0]
@@ -95,7 +95,7 @@ class TestSudoPasswordWithSecrets:
     async def test_passwordless_env_script_path_unchanged(self, session, mock_ctx):
         session._secrets = {'TOKEN': 'tok-abc123'}
         stdin = _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami')
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id)
         script = stdin.write.call_args[0][0]
         assert 'sudo -E whoami' in script
         assert 'sudo -S' not in script
@@ -105,21 +105,21 @@ class TestSudoPasswordRedaction:
     @pytest.mark.asyncio
     async def test_password_redacted_from_output(self, session, mock_ctx):
         _wire_exec(session, stdout=b'auth failed for ' + PASSWORD.encode() + b'\n')
-        result = await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        result = await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         assert PASSWORD not in result.stdout
         assert '***' in result.stdout
 
     @pytest.mark.asyncio
     async def test_password_redacted_from_stderr(self, session, mock_ctx):
         _wire_exec(session, stderr=b'sudo: ' + PASSWORD.encode() + b' is not in sudoers\n')
-        result = await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        result = await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         assert PASSWORD not in result.stderr
 
     @pytest.mark.asyncio
     async def test_password_redacted_from_transcript(self, session, mock_ctx):
         session.transcript.enabled = True
         _wire_exec(session, stdout=b'leaked: ' + PASSWORD.encode() + b'\n')
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
         entry = session.transcript.entries[0]
         assert PASSWORD not in entry.to_text()
         assert PASSWORD not in str(entry.to_dict())
@@ -138,10 +138,10 @@ class TestSudoPasswordRedaction:
         from mcp_remote_ssh.server.execute import ssh_execute
 
         _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
 
         _wire_exec(session, stdout=b'trace: ' + PASSWORD.encode() + b'\n')
-        result = await ssh_execute(mock_ctx, session.session_id, 'dmesg')
+        result = await ssh_execute(mock_ctx, 'dmesg', session.session_id)
         assert PASSWORD not in result.stdout
         assert '***' in result.stdout
 
@@ -152,11 +152,11 @@ class TestSudoPasswordRedaction:
         from mcp_remote_ssh.server.execute import _build_env_script, ssh_execute
 
         _wire_exec(session)
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'whoami', sudo_password=PASSWORD)
+        await ssh_sudo_execute(mock_ctx, 'whoami', session.session_id, sudo_password=PASSWORD)
 
         stdin = _wire_exec(session)
         session._secrets = {'TOKEN': 'tok-abc123'}
-        await ssh_execute(mock_ctx, session.session_id, 'env')
+        await ssh_execute(mock_ctx, 'env', session.session_id)
         script = stdin.write.call_args[0][0]
         assert 'export TOKEN' in script
         assert PASSWORD not in script

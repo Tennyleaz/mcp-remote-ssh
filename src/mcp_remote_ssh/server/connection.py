@@ -10,7 +10,7 @@ from loguru import logger
 
 from mcp_remote_ssh.models import SessionSummary
 from mcp_remote_ssh.server import mcp
-from mcp_remote_ssh.server.helpers import DESTRUCTIVE, OPEN_WORLD, READ_ONLY, get_session, get_store, run_sync
+from mcp_remote_ssh.server.helpers import DESTRUCTIVE, OPEN_WORLD, READ_ONLY, get_store, run_sync
 from mcp_remote_ssh.session import SSHSession
 
 # Serializes known_hosts access across concurrent first-time connections so
@@ -54,6 +54,81 @@ def _apply_host_key_policy(client: paramiko.SSHClient, policy: str, known_hosts:
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507
 
 
+async def open_ssh_session(
+    *,
+    host: str,
+    username: str,
+    port: int = 22,
+    password: str = '',
+    key_path: str = '',
+    pkey: paramiko.PKey | None = None,
+    timeout: int = 60,
+    host_key_policy: str = 'tofu',
+    known_hosts_path: str = '',
+    allow_agent_fallback: bool = True,
+) -> SSHSession:
+    """Open an SSH connection and return an unstored SSHSession.
+
+    Shared by ``ssh_connect`` and header-based login so both paths keep the
+    same TOFU / known_hosts behaviour. Header login sets
+    ``allow_agent_fallback=False`` so missing header credentials never fall
+    back to the agent or default key files.
+    """
+    policy = host_key_policy.strip().lower()
+    if policy not in _VALID_POLICIES:
+        msg = f'host_key_policy must be one of {", ".join(_VALID_POLICIES)}; got {host_key_policy!r}'
+        raise ValueError(msg)
+    known_hosts = Path(known_hosts_path).expanduser() if known_hosts_path else Path.home() / '.ssh' / 'known_hosts'
+
+    session = SSHSession(host=host, username=username, port=port)
+
+    connect_kwargs: dict[str, Any] = {
+        'hostname': host,
+        'port': port,
+        'username': username,
+        'timeout': timeout,
+        'allow_agent': False,
+        'look_for_keys': False,
+    }
+    if pkey is not None:
+        connect_kwargs['pkey'] = pkey
+    elif key_path:
+        connect_kwargs['key_filename'] = key_path
+        connect_kwargs['look_for_keys'] = True
+    elif password:
+        connect_kwargs['password'] = password
+    elif allow_agent_fallback:
+        connect_kwargs['allow_agent'] = True
+        connect_kwargs['look_for_keys'] = True
+    else:
+        msg = 'SSH login requires a password or private key'
+        raise ValueError(msg)
+
+    def _connect() -> None:
+        try:
+            if policy == 'ignore':
+                # no file access; just accept any key (legacy lab mode)
+                _apply_host_key_policy(session.client, policy, known_hosts)
+                session.client.connect(**connect_kwargs)
+                return
+            # Hold the known_hosts lock across policy setup AND connect: the
+            # AutoAddPolicy save inside connect() must not interleave with another
+            # first-time connect's known_hosts write (last writer would silently
+            # drop the other's new entry).
+            with _KNOWN_HOSTS_LOCK:
+                _apply_host_key_policy(session.client, policy, known_hosts)
+                session.client.connect(**connect_kwargs)
+        except OSError as exc:
+            # DNS failures, refused connections, timeouts: name the host so an
+            # agent juggling several connections can tell which one failed.
+            # Auth and host-key errors keep their specific paramiko types.
+            msg = f'Failed to connect to {username}@{host}:{port}: {exc}'
+            raise RuntimeError(msg) from exc
+
+    await run_sync(_connect)
+    return session
+
+
 @mcp.tool(annotations=OPEN_WORLD)
 async def ssh_connect(
     ctx: Context,
@@ -91,53 +166,16 @@ async def ssh_connect(
         SessionSummary with session_id, host, and connection status.
     """
     store = get_store(ctx)
-    policy = host_key_policy.strip().lower()
-    if policy not in _VALID_POLICIES:
-        msg = f'host_key_policy must be one of {", ".join(_VALID_POLICIES)}; got {host_key_policy!r}'
-        raise ValueError(msg)
-    known_hosts = Path(known_hosts_path).expanduser() if known_hosts_path else Path.home() / '.ssh' / 'known_hosts'
-
-    session = SSHSession(host=host, username=username, port=port)
-
-    connect_kwargs: dict[str, Any] = {
-        'hostname': host,
-        'port': port,
-        'username': username,
-        'timeout': timeout,
-        'allow_agent': False,
-        'look_for_keys': False,
-    }
-    if key_path:
-        connect_kwargs['key_filename'] = key_path
-        connect_kwargs['look_for_keys'] = True
-    elif password:
-        connect_kwargs['password'] = password
-    else:
-        connect_kwargs['allow_agent'] = True
-        connect_kwargs['look_for_keys'] = True
-
-    def _connect() -> None:
-        try:
-            if policy == 'ignore':
-                # no file access; just accept any key (legacy lab mode)
-                _apply_host_key_policy(session.client, policy, known_hosts)
-                session.client.connect(**connect_kwargs)
-                return
-            # Hold the known_hosts lock across policy setup AND connect: the
-            # AutoAddPolicy save inside connect() must not interleave with another
-            # first-time connect's known_hosts write (last writer would silently
-            # drop the other's new entry).
-            with _KNOWN_HOSTS_LOCK:
-                _apply_host_key_policy(session.client, policy, known_hosts)
-                session.client.connect(**connect_kwargs)
-        except OSError as exc:
-            # DNS failures, refused connections, timeouts: name the host so an
-            # agent juggling several connections can tell which one failed.
-            # Auth and host-key errors keep their specific paramiko types.
-            msg = f'Failed to connect to {username}@{host}:{port}: {exc}'
-            raise RuntimeError(msg) from exc
-
-    await run_sync(_connect)
+    session = await open_ssh_session(
+        host=host,
+        username=username,
+        port=port,
+        password=password,
+        key_path=key_path,
+        timeout=timeout,
+        host_key_policy=host_key_policy,
+        known_hosts_path=known_hosts_path,
+    )
 
     if record:
         session.transcript.enabled = True
@@ -160,23 +198,27 @@ async def ssh_list_sessions(ctx: Context) -> list[SessionSummary]:
 
 
 @mcp.tool(annotations=DESTRUCTIVE)
-async def ssh_close_session(ctx: Context, session_id: str) -> str:
+async def ssh_close_session(ctx: Context, session_id: str | None = None) -> str:
     """Close an SSH session and release all its resources (shell, SFTP,
     port forwards). WARNING: this kills any running processes in the session.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to close the header-derived session for this client.
 
     Returns:
         Confirmation message.
     """
+    from mcp_remote_ssh.server.helpers import resolve_session
+
     store = get_store(ctx)
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
+    sid = session.session_id
     if session.transcript.enabled:
         session.transcript.record('disconnect', host=session.host, entries=len(session.transcript.entries))
     errors = session.close()
-    await store.remove(session_id)
-    logger.info(f'Closed session {session_id} to {session.host}')
+    await store.remove(sid)
+    logger.info(f'Closed session {sid} to {session.host}')
     if errors:
-        return f'Session {session_id} closed with warnings: {"; ".join(errors)}'
-    return f'Session {session_id} to {session.host} closed.'
+        return f'Session {sid} closed with warnings: {"; ".join(errors)}'
+    return f'Session {sid} to {session.host} closed.'

@@ -122,7 +122,7 @@ class TestExecTimeout:
         session.client.exec_command.return_value = (stdin, stdout, stderr)
 
         with pytest.raises(RuntimeError, match='timed out after 30s'):
-            await ssh_execute(mock_ctx, session.session_id, 'sleep 999', timeout=30)
+            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
 
         # the exec channel must not leak
         stdin.channel.close.assert_called_once()
@@ -138,6 +138,6 @@ class TestExecTimeout:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (stdin, stdout, stderr)
 
-        result = await ssh_execute(mock_ctx, session.session_id, 'echo ok')
+        result = await ssh_execute(mock_ctx, 'echo ok', session.session_id)
         assert result.stdout == 'ok\n'
         stdin.channel.close.assert_not_called()
