@@ -465,7 +465,7 @@ class TestTranscriptTools:
         session.transcript.record('execute', command='hostname', stdout='testhost\n', stderr='', exit_code=0)
         session._sftp = MagicMock()
         path = tmp_path / 'nested' / 'session.log'
-        result = await ssh_save_transcript(mock_ctx, session.session_id, str(path))
+        result = await ssh_save_transcript(mock_ctx, str(path), session.session_id)
         assert str(path) in result
         assert path.read_text().count('$ hostname') == 1
         session._sftp.open.assert_not_called()
@@ -482,7 +482,7 @@ class TestTranscriptTools:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (MagicMock(), stdout, stderr)
 
-        result = await ssh_execute(mock_ctx, session.session_id, 'echo hello')
+        result = await ssh_execute(mock_ctx, 'echo hello', session.session_id)
         assert result.exit_code == 0
         assert result.stdout == 'hello\n'
         assert len(session.transcript.entries) == 1
@@ -501,7 +501,7 @@ class TestTranscriptTools:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (MagicMock(), stdout, stderr)
 
-        await ssh_execute(mock_ctx, session.session_id, 'echo hello')
+        await ssh_execute(mock_ctx, 'echo hello', session.session_id)
         assert len(session.transcript.entries) == 0
 
     @pytest.mark.asyncio
@@ -517,7 +517,7 @@ class TestTranscriptTools:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (MagicMock(), stdout, stderr)
 
-        result = await ssh_execute(mock_ctx, session.session_id, 'curl -H ...')
+        result = await ssh_execute(mock_ctx, 'curl -H ...', session.session_id)
         assert 'supersecret123' not in result.stdout
         assert 'supersecret123' not in session.transcript.entries[0].data['stdout']
         assert '***' in session.transcript.entries[0].data['stdout']
@@ -534,5 +534,5 @@ class TestTranscriptTools:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (MagicMock(), stdout, stderr)
 
-        await ssh_sudo_execute(mock_ctx, session.session_id, 'systemctl status sshd')
+        await ssh_sudo_execute(mock_ctx, 'systemctl status sshd', session.session_id)
         assert session.transcript.entries[0].data['command'] == 'sudo systemctl status sshd'

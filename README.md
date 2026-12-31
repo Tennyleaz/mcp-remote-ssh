@@ -62,7 +62,8 @@ ssh_execute(session_id="abc", command="uname -a")
 
 | Threat | Mitigated? | How |
 |--------|-----------|-----|
-| Secret in LLM context window | Yes | Output redaction replaces values with `***` |
+| Secret in LLM context window | Yes | Output redaction replaces values with `***`; HTTP clients can keep SSH passwords/keys in `X-SSH-*` headers instead of tool arguments |
+| Unauthenticated HTTP callers | Optional | Set `API_TOKEN` so every HTTP request must send `Authorization: Bearer …` |
 | Secret in remote process tree (shell) | Yes | Shell builtins (`read`/`export`) don't fork |
 | Secret in remote process tree (exec) | Yes | Secrets fed via stdin, never in `/proc/*/cmdline` |
 | LLM tries `cat` on the env file | N/A | File is local-only, doesn't exist on remote |
@@ -126,7 +127,7 @@ uvx mcp-remote-ssh                    # or: pip install mcp-remote-ssh
 uvx mcp-remote-ssh[tasks]             # with the MCP Tasks extension (optional)
 ```
 
-Optional environment variables: `MCP_REMOTE_SSH_CACHE_TTL` (tool-list cache hint, default 300s) and `MCP_REMOTE_SSH_MAX_RESPONSE_BYTES` (response cap for unbounded-output tools, default 200000).
+Optional environment variables: `MCP_REMOTE_SSH_CACHE_TTL` (tool-list cache hint, default 300s), `MCP_REMOTE_SSH_MAX_RESPONSE_BYTES` (response cap for unbounded-output tools, default 200000), and `API_TOKEN` (optional HTTP bearer token; see below).
 
 ## Modern MCP features
 
@@ -149,13 +150,119 @@ Optional environment variables: `MCP_REMOTE_SSH_CACHE_TTL` (tool-list cache hint
 }
 ```
 
+## Header-based SSH login (HTTP transports)
+
+On `streamable-http` and `sse`, tools that used to require `session_id` now accept it as optional. When `session_id` is omitted, the server logs in with SSH credentials from the **MCP client's HTTP headers**. Those values never appear in tool arguments, so the LLM and conversation logs do not see them.
+
+The existing `ssh_connect` + explicit `session_id` flow is unchanged. Header login is not available on stdio.
+
+| Header | Required | Meaning |
+|---|---|---|
+| `X-SSH-Host` | yes | Remote hostname or IP |
+| `X-SSH-Port` | no | SSH port (default `22`) |
+| `X-SSH-User` | yes | SSH username |
+| `X-SSH-Password` | one of password/key | Password authentication |
+| `X-SSH-Private-Key` | one of password/key | Standard base64 of the private key **file contents** (no key file needed on the server) |
+| `X-SSH-Passphrase` | no | Passphrase for an encrypted `X-SSH-Private-Key` |
+
+If host/user is missing, or neither password nor private key is present, the tool fails immediately. There is no fallback to `ssh_connect` arguments, the SSH agent, or default key files. Send either `X-SSH-Password` or `X-SSH-Private-Key`, not both.
+
+Header passwords, passphrases, and private-key material are registered for the same output redaction used by env-file secrets. Header values are never written to logs or transcripts.
+
+Host keys still use the default **TOFU** policy (`~/.ssh/known_hosts`).
+
+### Connection reuse
+
+A header-derived SSH connection is created on the first tool call that omits `session_id`, then reused:
+
+- Reuse key = hash of (`mcp-session-id` if the client sent one) + host + port + user + password/key/passphrase
+- The same MCP HTTP client with the same headers reuses one connection
+- A different MCP client cannot reuse that connection unless its SSH headers (and `mcp-session-id`, when present) match
+- On the 2026-07-28 protocol there is no stable `mcp-session-id`; reuse is then keyed only by the credential hash, so two clients still cannot share a connection unless their SSH headers match
+
+### MCP Inspector (Streamable HTTP)
+
+1. Start the server: `uvx mcp-remote-ssh --transport streamable-http --port 9810`
+2. In MCP Inspector choose **Streamable HTTP**, URL `http://127.0.0.1:9810/mcp`
+3. Add custom headers: `X-SSH-Host`, `X-SSH-User`, and `X-SSH-Password` or `X-SSH-Private-Key`
+4. If `API_TOKEN` is set, also add `Authorization: Bearer <API_TOKEN>`
+5. Call `ssh_execute` with `command` only — omit `session_id`
+
+### JSON client config with headers
+
+```json
+{
+  "mcpServers": {
+    "remote-ssh": {
+      "url": "http://127.0.0.1:9810/mcp",
+      "headers": {
+        "Authorization": "Bearer replace-with-API_TOKEN",
+        "X-SSH-Host": "lab.example.com",
+        "X-SSH-Port": "22",
+        "X-SSH-User": "admin",
+        "X-SSH-Password": "replace-with-ssh-password"
+      }
+    }
+  }
+}
+```
+
+Key-based example (`X-SSH-Private-Key` is base64 of the key file, not a path):
+
+```bash
+base64 -w0 ~/.ssh/id_ed25519
+```
+
+```json
+{
+  "mcpServers": {
+    "remote-ssh": {
+      "url": "http://127.0.0.1:9810/mcp",
+      "headers": {
+        "X-SSH-Host": "lab.example.com",
+        "X-SSH-User": "admin",
+        "X-SSH-Private-Key": "LS0tLS1CRUdJTiBPUEVOU1NIIFBSSVZBVEUgS0VZLS0tLS0K...",
+        "X-SSH-Passphrase": "optional-key-passphrase"
+      }
+    }
+  }
+}
+```
+
+## Optional HTTP bearer token (`API_TOKEN`)
+
+If the `API_TOKEN` environment variable is set, **every** HTTP request to the MCP server must send `Authorization: Bearer <API_TOKEN>`. Comparison is constant-time. A missing or wrong token returns **401**. If `API_TOKEN` is unset or empty, HTTP behaviour is unchanged (no auth), matching previous releases.
+
+`API_TOKEN` only gates access to the MCP HTTP endpoint. It is **not** mapped to any SSH account or host.
+
+`--expose` is still required to bind a non-loopback address even when `API_TOKEN` is set. The token is a single shared secret, SSH passwords and keys travel in request headers, and plaintext HTTP would leak both. Bind loopback, or put TLS in front, rather than treating the token as a substitute for network isolation.
+
+## TLS and reverse proxies
+
+SSH credentials in `X-SSH-*` headers and the optional bearer token are only as safe as the HTTP hop that carries them:
+
+- Prefer loopback (`127.0.0.1`) between the MCP client and this server
+- If the server is reached over a network, terminate **TLS** on a reverse proxy (Caddy, nginx, Traefik) and forward to the loopback listener
+- Do not publish port 9810 on `0.0.0.0` without TLS
+- Configure the proxy to forward `Authorization` and the `X-SSH-*` headers, and to avoid access logs that record those header values
+
+## Docker Compose
+
+Copy `.env.example` to `.env`, adjust values, then:
+
+```bash
+docker compose up --build -d
+```
+
+The container listens on `0.0.0.0` and passes `--expose` because that is required inside Docker. Host publishing defaults to `127.0.0.1:9810`. `API_TOKEN` is read from `.env` and injected into the container. `keys/` and `data/` are local runtime directories and are gitignored.
+
 ## Tools (24)
 
 ### Connection
 
 | Tool | Description |
 |------|-------------|
-| `ssh_connect` | Connect with password, key, or agent auth. Optional `record=True` to start a transcript immediately. Returns `session_id` |
+| `ssh_connect` | Connect with password, key, or agent auth. Optional `record=True` to start a transcript immediately. Returns `session_id`. On HTTP, later tools may omit `session_id` and log in from `X-SSH-*` headers instead |
 | `ssh_list_sessions` | List active sessions |
 | `ssh_close_session` | Close a session and release resources |
 

@@ -31,6 +31,8 @@ This MCP server provides SSH access to remote hosts for AI agents. The security 
 - **Stdin injection**: Secrets are fed to exec channels via stdin, not command-line arguments (invisible to `ps aux`)
 - **Shell builtins**: Interactive shell injection uses `read`/`export` builtins (no child process spawned)
 - **Local file only**: Secret env files are read from the MCP server's local filesystem, never from the remote host
+- **Header SSH login**: On HTTP transports, SSH credentials can be supplied in `X-SSH-*` request headers so they never enter tool arguments or the LLM context. Header passwords/passphrases/keys are redacted from tool output
+- **Optional `API_TOKEN`**: When set, HTTP requests must present `Authorization: Bearer <API_TOKEN>`. This authenticates the MCP endpoint only; it does not select an SSH account. Non-loopback binds still require `--expose`
 
 ### Known Limitations
 

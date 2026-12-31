@@ -5,6 +5,8 @@ from pathlib import Path
 import click
 from loguru import logger
 
+from mcp_remote_ssh.http_auth import get_api_token, http_middleware_for_api_token
+
 try:
     LOG_DIR = Path.home() / '.mcp_remote_ssh'
     LOG_DIR.mkdir(exist_ok=True)
@@ -27,8 +29,10 @@ _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
     '--expose',
     is_flag=True,
     default=False,
-    help='Allow binding a non-loopback host on HTTP transports. WARNING: this server has no '
-    'authentication -- anyone who can reach the port can execute arbitrary commands via SSH.',
+    help='Allow binding a non-loopback host on HTTP transports. WARNING: even with '
+    'API_TOKEN set, SSH credentials travel in HTTP headers and a shared bearer token '
+    'is not a substitute for TLS or network isolation. Pass --expose only when you '
+    'accept that exposure.',
 )
 def main(
     transport: str,
@@ -41,14 +45,31 @@ def main(
     if transport == 'stdio':
         asyncio.run(mcp.run_async(transport=transport))
     elif transport in ('sse', 'streamable-http'):
+        # Keep --expose required for non-loopback binds even when API_TOKEN is
+        # set: the token is a single shared secret, SSH passwords/keys ride in
+        # request headers, and plaintext HTTP still leaks both if the port is
+        # reachable. API_TOKEN authenticates callers; it does not make a public
+        # bind safe on its own.
         if host not in _LOOPBACK_HOSTS and not expose:
+            auth_note = (
+                'API_TOKEN is set, but a shared bearer token does not replace TLS or network isolation'
+                if get_api_token()
+                else 'this server executes arbitrary commands and has no auth'
+            )
             msg = (
-                f'Refusing to bind {host} on the {transport} transport without authentication: '
-                'this server executes arbitrary commands and has no auth. Pass --expose to '
-                'accept unauthenticated network exposure, or bind a loopback host.'
+                f'Refusing to bind {host} on the {transport} transport: {auth_note}. '
+                'Pass --expose to accept network exposure, or bind a loopback host.'
             )
             raise click.UsageError(msg)
-        asyncio.run(mcp.run_async(transport=transport, host=host, port=port))
+        middleware = http_middleware_for_api_token()
+        asyncio.run(
+            mcp.run_async(
+                transport=transport,
+                host=host,
+                port=port,
+                middleware=middleware or None,
+            )
+        )
 
 
 if __name__ == '__main__':

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Features
+
+- **Header-based SSH login on HTTP transports** — when `session_id` is omitted, streamable-http / sse tools log in from `X-SSH-Host`, `X-SSH-Port`, `X-SSH-User`, and `X-SSH-Password` or base64 `X-SSH-Private-Key` (optional `X-SSH-Passphrase`). Missing headers fail immediately with no fallback. Connections are reused per MCP client scope + credential hash. Header secrets are redacted from tool output and never logged
+- **Optional `API_TOKEN` bearer auth** — when set, every HTTP request must send `Authorization: Bearer <API_TOKEN>` (constant-time compare) or receive 401. Unset keeps the previous unauthenticated HTTP behaviour. The token is not mapped to SSH accounts. Non-loopback binds still require `--expose`
+
+### Notes
+
+- Docker Compose files (`docker-compose.yml`, `.env.example`) run the HTTP server locally; `.env`, `keys/`, and `data/` are gitignored
+
 ## 0.5.1 (2026-12-04)
 
 ### Security

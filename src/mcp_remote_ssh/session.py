@@ -159,6 +159,9 @@ class SSHSession:
     _secrets: dict[str, str] = field(default_factory=dict, repr=False)
     _redact_only: list[str] = field(default_factory=list, repr=False)
     transcript: Transcript = field(default_factory=Transcript, repr=False)
+    # In-memory reuse key for header-derived sessions. Empty for ssh_connect
+    # sessions. Never logged and never included in summaries.
+    header_reuse_key: str = field(default='', repr=False)
 
     def register_secret_value(self, value: str) -> None:
         """Register a raw secret value for output redaction without injecting
@@ -309,11 +312,15 @@ class SessionStore:
 
     def __init__(self) -> None:
         self._sessions: dict[str, SSHSession] = {}
+        self._header_keys: dict[str, str] = {}
         self._lock = asyncio.Lock()
+        self.header_connect_lock = asyncio.Lock()
 
     async def add(self, session: SSHSession) -> None:
         async with self._lock:
             self._sessions[session.session_id] = session
+            if session.header_reuse_key:
+                self._header_keys[session.header_reuse_key] = session.session_id
 
     def get(self, session_id: str) -> SSHSession:
         session = self._sessions.get(session_id)
@@ -325,9 +332,20 @@ class SessionStore:
             raise ValueError(msg)
         return session
 
+    def get_by_header_key(self, reuse_key: str) -> SSHSession | None:
+        session_id = self._header_keys.get(reuse_key)
+        if session_id is None:
+            return None
+        return self._sessions.get(session_id)
+
     async def remove(self, session_id: str) -> SSHSession | None:
         async with self._lock:
-            return self._sessions.pop(session_id, None)
+            session = self._sessions.pop(session_id, None)
+            if session is not None and session.header_reuse_key:
+                current = self._header_keys.get(session.header_reuse_key)
+                if current == session_id:
+                    del self._header_keys[session.header_reuse_key]
+            return session
 
     def list_all(self) -> list[dict[str, Any]]:
         return [s.summary() for s in self._sessions.values()]

@@ -177,7 +177,7 @@ class TestWriteConfirmation:
     async def test_write_unconfirmed_returns_question_without_writing(self, session):
         ctx = modern_ctx(responses=None)
         ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(ctx, session.session_id, '/etc/app/config', 'new content')
+        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
         assert isinstance(result, InputRequiredResult)
         session._sftp.open.assert_not_called()
 
@@ -185,7 +185,7 @@ class TestWriteConfirmation:
     async def test_write_confirmed_writes(self, session):
         ctx = modern_ctx(responses={'confirm': accepted()})
         ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(ctx, session.session_id, '/etc/app/config', 'new content')
+        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
         assert isinstance(result, str) and 'Wrote' in result
         session._sftp.open.assert_called_once_with('/etc/app/config', 'w')
 
@@ -194,7 +194,7 @@ class TestWriteConfirmation:
         ctx = modern_ctx(responses=None)  # would ask, but confirm=False
         ctx.request_context.lifespan_context.sessions.get.return_value = session
         result = await ssh_write_remote_file(
-            ctx, session.session_id, '/etc/app/config', 'new content', confirm=False
+            ctx, '/etc/app/config', 'new content', session.session_id, confirm=False
         )
         assert 'Wrote' in result
 
@@ -203,7 +203,7 @@ class TestWriteConfirmation:
         ctx = modern_ctx(responses={'confirm': declined()})
         ctx.request_context.lifespan_context.sessions.get.return_value = session
         with pytest.raises(ToolError, match='cancelled'):
-            await ssh_write_remote_file(ctx, session.session_id, '/etc/app/config', 'new content')
+            await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
         session._sftp.open.assert_not_called()
 
     @pytest.mark.asyncio
@@ -211,7 +211,7 @@ class TestWriteConfirmation:
         ctx = modern_ctx(responses=None)
         ctx.request_context.lifespan_context.sessions.get.return_value = session
         result = await ssh_write_remote_file(
-            ctx, session.session_id, '/var/log/notes', 'more', append=True
+            ctx, '/var/log/notes', 'more', session.session_id, append=True
         )
         assert 'Appended' in result
         session._sftp.open.assert_called_once_with('/var/log/notes', 'a')
@@ -232,7 +232,7 @@ class TestStructuredResults:
         ctx = MagicMock()
         ctx.request_context.lifespan_context.sessions.get.return_value = session
 
-        result = await ssh_execute(ctx, session.session_id, 'echo hello')
+        result = await ssh_execute(ctx, 'echo hello', session.session_id)
         assert isinstance(result, ExecResult)
         assert result.stdout == 'hello\n'
         assert result.exit_code == 0

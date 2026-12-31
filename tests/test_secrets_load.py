@@ -42,7 +42,7 @@ class TestLoadEnvFromLocalFile:
 
     @pytest.mark.asyncio
     async def test_reads_local_file(self, env_file, session, mock_ctx):
-        result = await ssh_load_env_file(mock_ctx, session.session_id, str(env_file))
+        result = await ssh_load_env_file(mock_ctx, str(env_file), session.session_id)
         assert 'TOKEN' in result
         assert 'DB_PASS' in result
         assert 'API_KEY' in result
@@ -52,26 +52,26 @@ class TestLoadEnvFromLocalFile:
 
     @pytest.mark.asyncio
     async def test_secrets_stored_in_session(self, env_file, session, mock_ctx):
-        await ssh_load_env_file(mock_ctx, session.session_id, str(env_file))
+        await ssh_load_env_file(mock_ctx, str(env_file), session.session_id)
         assert session._secrets['TOKEN'] == 'local_secret_abc'
         assert session._secrets['DB_PASS'] == 'hunter2'
         assert session._secrets['API_KEY'] == 'quoted_key_123'
 
     @pytest.mark.asyncio
     async def test_file_not_found(self, session, mock_ctx):
-        result = await ssh_load_env_file(mock_ctx, session.session_id, '/nonexistent/path.env')
+        result = await ssh_load_env_file(mock_ctx, '/nonexistent/path.env', session.session_id)
         assert 'not found' in result.lower()
 
     @pytest.mark.asyncio
     async def test_empty_file(self, tmp_path, session, mock_ctx):
         f = tmp_path / 'empty.env'
         f.write_text('# only comments\n\n')
-        result = await ssh_load_env_file(mock_ctx, session.session_id, str(f))
+        result = await ssh_load_env_file(mock_ctx, str(f), session.session_id)
         assert 'No KEY=VALUE' in result
 
     @pytest.mark.asyncio
     async def test_redaction_works_after_load(self, env_file, session, mock_ctx):
-        await ssh_load_env_file(mock_ctx, session.session_id, str(env_file))
+        await ssh_load_env_file(mock_ctx, str(env_file), session.session_id)
         output = 'Connected with token local_secret_abc successfully'
         redacted = session.redact(output)
         assert 'local_secret_abc' not in redacted
@@ -81,7 +81,7 @@ class TestLoadEnvFromLocalFile:
     async def test_does_not_read_remote_file(self, env_file, session, mock_ctx):
         """Verify SFTP is never called -- the file is local only."""
         session._sftp = MagicMock()
-        await ssh_load_env_file(mock_ctx, session.session_id, str(env_file))
+        await ssh_load_env_file(mock_ctx, str(env_file), session.session_id)
         session._sftp.open.assert_not_called()
 
     @pytest.mark.asyncio
@@ -90,7 +90,7 @@ class TestLoadEnvFromLocalFile:
         f = tmp_path / 'secrets.env'
         f.write_text('VAR=value\n')
         monkeypatch.setenv('HOME', str(tmp_path))
-        result = await ssh_load_env_file(mock_ctx, session.session_id, '~/secrets.env')
+        result = await ssh_load_env_file(mock_ctx, '~/secrets.env', session.session_id)
         assert 'VAR' in result
 
 
@@ -125,7 +125,7 @@ class TestShellInjectionScope:
 
         f = tmp_path / 'new.env'
         f.write_text('NEW_A=aaa\nNEW_B=bbb\n')
-        await ssh_load_env_file(mock_ctx, session.session_id, str(f))
+        await ssh_load_env_file(mock_ctx, str(f), session.session_id)
 
         sent = [c.args[0] for c in session.shell_send.call_args_list]
         assert len(sent) == 2  # not 3: OLD_VAR must not be re-injected

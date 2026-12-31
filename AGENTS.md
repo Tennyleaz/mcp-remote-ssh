@@ -60,16 +60,18 @@ tests fail (that is the point):
 
 ```
 src/mcp_remote_ssh/
-├── __init__.py            # entrypoint, CLI
+├── __init__.py            # entrypoint, CLI, optional API_TOKEN middleware
+├── header_auth.py         # X-SSH-* header parsing and private-key decode
+├── http_auth.py           # optional API_TOKEN bearer gate for HTTP
 ├── session.py             # SSHSession (state, redaction, shell buffer,
 │                          #   PortForward, SessionStore) — no asyncio here
 ├── lifespan.py            # FastMCP lifespan: creates the SessionStore
 └── server/
     ├── __init__.py        # the FastMCP instance
     ├── helpers.py         # SHARED FACILITIES — use these, don't reinvent:
-    │                      #   run_sync(), get_connected_session(),
-    │                      #   get_shell_session(), inject_secrets_into_shell(),
-    │                      #   annotation constants
+    │                      #   run_sync(), resolve_session(),
+    │                      #   get_connected_session(), get_shell_session(),
+    │                      #   inject_secrets_into_shell(), annotation constants
     ├── connection.py      # ssh_connect / list / close (host key policy lives here)
     ├── execute.py         # ssh_execute / ssh_sudo_execute (both use _run_remote)
     ├── shell.py           # interactive shell tools
@@ -83,9 +85,12 @@ Conventions:
 
 - Paramiko is synchronous: **every** blocking call must go through
   `run_sync()` so the event loop is never blocked.
-- Tool prologue: `session = get_connected_session(ctx, session_id)` (or
-  `get_shell_session` for shell tools). Some tools deliberately use plain
-  `get_session` (no liveness check) — preserve that where it exists.
+- Tool prologue: `session = await get_connected_session(ctx, session_id)` (or
+  `get_shell_session` for shell tools). `session_id` is optional on HTTP:
+  omit it to log in from `X-SSH-*` headers. Some tools deliberately use
+  `resolve_session` (no liveness check) — preserve that where it exists.
+- Header login must never log header values, passwords, passphrases, or
+  private keys. Register those secrets on the session for output redaction.
 - `ssh_load_env_file` injects **only the newly loaded** secrets into an open
   shell (`inject_secrets_into_shell(session, secrets)`); `ssh_shell_open`
   injects all loaded ones. This distinction is regression-tested.

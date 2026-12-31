@@ -33,3 +33,8 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Local Compose / runtime data (never commit secrets or host keys)
+.env
+keys/
+data/

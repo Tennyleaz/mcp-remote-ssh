@@ -1,0 +1,25 @@
+services:
+  mcp-remote-ssh:
+    build: .
+    image: mcp-remote-ssh:local
+    container_name: ${CONTAINER_NAME:-mcp-remote-ssh}
+    restart: unless-stopped
+    command:
+      - --transport
+      - ${MCP_TRANSPORT:-streamable-http}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "${MCP_PORT:-9810}"
+      - --expose
+    ports:
+      - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9810}:${MCP_PORT:-9810}"
+    environment:
+      TZ: ${TZ:-Asia/Taipei}
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      - ${SSH_KEYS_DIR:-./keys}:/keys:ro
+      - known_hosts:/root/.ssh
+      - ${DATA_DIR:-./data}:/data
+volumes:
+  known_hosts:

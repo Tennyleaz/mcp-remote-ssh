@@ -96,7 +96,7 @@ class TestTranscriptCommandRedaction:
         _wire_exec(session)
         ctx = _mock_ctx(session)
 
-        await ssh_sudo_execute(ctx, session.session_id, f'echo {PASSWORD} | wall', sudo_password=PASSWORD)
+        await ssh_sudo_execute(ctx, f'echo {PASSWORD} | wall', session.session_id, sudo_password=PASSWORD)
         entry = session.transcript.entries[0]
         assert PASSWORD not in entry.data['command']
         assert '***' in entry.data['command']
@@ -109,7 +109,7 @@ class TestTranscriptCommandRedaction:
         _wire_exec(session)
         ctx = _mock_ctx(session)
 
-        await ssh_execute(ctx, session.session_id, 'curl -H tok-xyz http://x')
+        await ssh_execute(ctx, 'curl -H tok-xyz http://x', session.session_id)
         entry = session.transcript.entries[0]
         assert 'tok-xyz' not in entry.data['command']
 
@@ -126,7 +126,7 @@ class TestTotalWallClockBound:
         ctx = _mock_ctx(session)
 
         with pytest.raises(RuntimeError, match='total wall-clock limit'):
-            await ssh_execute(ctx, session.session_id, 'yes | tee /dev/null', timeout=1)
+            await ssh_execute(ctx, 'yes | tee /dev/null', session.session_id, timeout=1)
 
 
 class TestEnvClamping:
@@ -151,7 +151,7 @@ class TestParamFloors:
         _wire_exec(session)
         ctx = _mock_ctx(session)
 
-        await ssh_execute(ctx, session.session_id, 'true', timeout=0)
+        await ssh_execute(ctx, 'true', session.session_id, timeout=0)
         assert session.client.exec_command.call_args[1]['timeout'] == 1
 
 
@@ -215,7 +215,7 @@ class TestLiveTestFollowups:
         from mcp_remote_ssh.server.execute import _FIELD_BUDGET, ssh_execute
 
         stdin, out, err = _wire_exec(session, stdout=b'x' * (_FIELD_BUDGET * 3))
-        result = await ssh_execute(mock_ctx, session.session_id, 'flood')
+        result = await ssh_execute(mock_ctx, 'flood', session.session_id)
         assert len(result.stdout) < _FIELD_BUDGET + 200
         assert 'truncated' in result.stdout
         assert result.exit_code == 0  # full structured result, not mid-cut JSON
@@ -229,10 +229,10 @@ class TestLiveTestFollowups:
         out.read.side_effect = TimeoutError()
 
         with pytest.raises(RuntimeError, match=r'sleep 999'):
-            await ssh_execute(mock_ctx, session.session_id, 'sleep 999', timeout=30)
+            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
         # the wrapper must not be what the user sees
         try:
-            await ssh_execute(mock_ctx, session.session_id, 'sleep 999', timeout=30)
+            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
         except RuntimeError as e:
             assert ': bash' not in str(e)
 
@@ -269,7 +269,7 @@ class TestLiveTestFollowups:
         session._sftp = self._live_sftp()
         session._sftp.open.side_effect = FileNotFoundError(2, 'No such file')
         with pytest.raises(RuntimeError, match='/tmp/missing/dir/file.txt'):
-            await ssh_read_remote_file(mock_ctx, session.session_id, '/tmp/missing/dir/file.txt')
+            await ssh_read_remote_file(mock_ctx, '/tmp/missing/dir/file.txt', session.session_id)
 
     @pytest.mark.asyncio
     async def test_sftp_write_error_names_path_with_hint(self, session, mock_ctx):
@@ -278,4 +278,4 @@ class TestLiveTestFollowups:
         session._sftp = self._live_sftp()
         session._sftp.open.side_effect = FileNotFoundError(2, 'No such file')
         with pytest.raises(RuntimeError, match=r'/tmp/no-dir/x\.txt.*parent directory may not exist'):
-            await ssh_write_remote_file(mock_ctx, session.session_id, '/tmp/no-dir/x.txt', 'data', confirm=False)
+            await ssh_write_remote_file(mock_ctx, '/tmp/no-dir/x.txt', 'data', session.session_id, confirm=False)

@@ -11,13 +11,11 @@ from mcp_remote_ssh.server.helpers import (
     DESTRUCTIVE,
     MUTATING,
     get_connected_session,
-    get_session,
     inject_secrets_into_shell,
+    resolve_session,
 )
 
-_ENV_LINE_RE = re.compile(
-    r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$'
-)
+_ENV_LINE_RE = re.compile(r'^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$')
 
 
 def _parse_env_content(content: str) -> dict[str, str]:
@@ -40,8 +38,8 @@ def _parse_env_content(content: str) -> dict[str, str]:
 @mcp.tool(annotations=MUTATING)
 async def ssh_load_env_file(
     ctx: Context,
-    session_id: str,
     file_path: str,
+    session_id: str | None = None,
 ) -> str:
     """Load environment variables from a LOCAL file (on the machine running
     this MCP server) into the remote SSH session.
@@ -58,14 +56,15 @@ async def ssh_load_env_file(
        exposure in the process tree on the remote host.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
         file_path: Absolute path to the env file on the LOCAL machine
                    (where this MCP server is running).
 
     Returns:
         Confirmation with variable names (never values).
     """
-    session = get_connected_session(ctx, session_id)
+    session = await get_connected_session(ctx, session_id)
 
     local_file = Path(file_path).expanduser()
     if not local_file.exists():
@@ -86,8 +85,7 @@ async def ssh_load_env_file(
     # AND redacted, including their base64/hex/reversed derived forms)
     session.register_secrets(secrets)
     logger.info(
-        f'[{session_id}] Loaded {len(secrets)} secrets from local file {file_path}: '
-        f'{", ".join(secrets.keys())}'
+        f'[{session.session_id}] Loaded {len(secrets)} secrets from local file {file_path}: {", ".join(secrets.keys())}'
     )
 
     # If a shell is open, inject only the newly loaded secrets via builtins
@@ -102,7 +100,7 @@ async def ssh_load_env_file(
 @mcp.tool(annotations=DESTRUCTIVE)
 async def ssh_clear_secrets(
     ctx: Context,
-    session_id: str,
+    session_id: str | None = None,
 ) -> str:
     """Clear all secret values from the redaction registry: env-file secrets
     AND redaction-only values (e.g. sudo passwords). Loaded values will no
@@ -110,14 +108,15 @@ async def ssh_clear_secrets(
     variables from the remote shell.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
 
     Returns:
         Confirmation message.
     """
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
     count = len(session._secrets) + len(session._redact_only)
     session._secrets.clear()
     session._redact_only.clear()
-    logger.info(f'[{session_id}] Cleared {count} secret values from redaction registry')
+    logger.info(f'[{session.session_id}] Cleared {count} secret values from redaction registry')
     return f'Cleared {count} secret values from redaction registry.'

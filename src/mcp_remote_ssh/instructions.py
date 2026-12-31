@@ -9,6 +9,10 @@ You have full SSH access to remote hosts through session-based tools.
 ## Session lifecycle
 1. `ssh_connect(host, username, ...)` returns a `session_id` used by every
    other tool. Pass `record=True` when an audit trail of your actions matters.
+   On HTTP transports the operator may instead put SSH login in request
+   headers (`X-SSH-Host`, `X-SSH-User`, and `X-SSH-Password` or
+   `X-SSH-Private-Key`). In that setup omit `session_id` on later tools;
+   never ask the user to paste passwords or keys into tool arguments.
 2. Do your work.
 3. `ssh_close_session(session_id)` when finished -- it kills anything still
    running in the session, so save transcripts first.

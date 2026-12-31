@@ -7,6 +7,7 @@ import shlex
 from typing import Any
 
 from fastmcp.exceptions import ToolError
+from loguru import logger
 from mcp_types import ElicitRequest, ElicitRequestFormParams, InputRequiredResult, ToolAnnotations
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
@@ -62,16 +63,28 @@ def get_store(ctx: Any):
     return ctx.request_context.lifespan_context.sessions
 
 
-def get_connected_session(ctx: Any, session_id: str) -> SSHSession:
+async def resolve_session(ctx: Any, session_id: str | None) -> SSHSession:
+    """Resolve an explicit session_id, or lazily open a header-derived session.
+
+    When ``session_id`` is provided the existing ssh_connect flow is used
+    unchanged. When it is omitted, SSH login is taken only from HTTP
+    request headers; missing headers fail immediately with no fallback.
+    """
+    if session_id:
+        return get_session(ctx, session_id)
+    return await _get_or_create_header_session(ctx)
+
+
+async def get_connected_session(ctx: Any, session_id: str | None) -> SSHSession:
     """Retrieve an SSH session and raise if it is no longer connected."""
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
     require_connected(session)
     return session
 
 
-def get_shell_session(ctx: Any, session_id: str) -> SSHSession:
+async def get_shell_session(ctx: Any, session_id: str | None) -> SSHSession:
     """Retrieve an SSH session and raise if it has no interactive shell."""
-    session = get_session(ctx, session_id)
+    session = await resolve_session(ctx, session_id)
     require_shell(session)
     return session
 
@@ -81,18 +94,76 @@ def require_connected(session: SSHSession) -> None:
     if not session.is_connected:
         msg = (
             f'SSH session {session.session_id} to {session.host} is disconnected. '
-            'Use ssh_connect to establish a new connection.'
+            'Use ssh_connect to establish a new connection, or retry the tool '
+            'without session_id so header login can reconnect.'
         )
         raise RuntimeError(msg)
+
+
+async def _get_or_create_header_session(ctx: Any) -> SSHSession:
+    """Open or reuse an SSH session from the current HTTP request headers."""
+    from mcp_remote_ssh.header_auth import (
+        http_request_available,
+        load_private_key,
+        mcp_client_scope,
+        parse_header_login,
+        read_request_headers,
+    )
+    from mcp_remote_ssh.server.connection import open_ssh_session
+
+    if not http_request_available():
+        msg = (
+            'session_id is required unless the MCP server is reached over HTTP '
+            '(streamable-http or sse) with X-SSH-Host, X-SSH-User, and '
+            'X-SSH-Password or X-SSH-Private-Key headers.'
+        )
+        raise ValueError(msg)
+
+    headers = read_request_headers()
+    login = parse_header_login(headers)
+    reuse_key = login.reuse_key(mcp_client_scope(headers))
+    store = get_store(ctx)
+
+    async with store.header_connect_lock:
+        existing = store.get_by_header_key(reuse_key)
+        if existing is not None and existing.is_connected:
+            return existing
+        if existing is not None:
+            existing.close()
+            await store.remove(existing.session_id)
+
+        pkey = None
+        if login.private_key_pem:
+            pkey = load_private_key(login.private_key_pem, login.passphrase)
+
+        session = await open_ssh_session(
+            host=login.host,
+            username=login.username,
+            port=login.port,
+            password=login.password,
+            pkey=pkey,
+            allow_agent_fallback=False,
+        )
+        session.header_reuse_key = reuse_key
+        if login.password:
+            session.register_secret_value(login.password)
+        if login.passphrase:
+            session.register_secret_value(login.passphrase)
+        if login.private_key_pem:
+            session.register_secret_value(login.private_key_pem)
+        if login.private_key_b64:
+            session.register_secret_value(login.private_key_b64)
+        await store.add(session)
+        logger.info(
+            f'Header login connected to {login.username}@{login.host}:{login.port} as session {session.session_id}'
+        )
+        return session
 
 
 def require_shell(session: SSHSession) -> None:
     """Raise if the session has no interactive shell open."""
     if not session.has_shell:
-        msg = (
-            f'No interactive shell on session {session.session_id}. '
-            'Use ssh_shell_open to start one.'
-        )
+        msg = f'No interactive shell on session {session.session_id}. Use ssh_shell_open to start one.'
         raise RuntimeError(msg)
 
 

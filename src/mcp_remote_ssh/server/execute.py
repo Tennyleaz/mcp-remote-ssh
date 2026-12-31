@@ -85,8 +85,8 @@ def _run_remote(session, command, timeout, stdin_data=None, display=None) -> dic
 @mcp.tool(annotations=OPEN_WORLD)
 async def ssh_execute(
     ctx: Context,
-    session_id: str,
     command: str,
+    session_id: str | None = None,
     timeout: int = 120,
 ) -> ExecResult:
     """Execute a command on the remote host and return structured output.
@@ -97,7 +97,8 @@ async def ssh_execute(
     injected as environment variables for this command.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
         command: Shell command to execute.
         timeout: Maximum idle seconds before the channel times out; total
             wall-clock is bounded to timeout + 30s (default: 120).
@@ -105,7 +106,7 @@ async def ssh_execute(
     Returns:
         ExecResult with stdout, stderr, and exit_code.
     """
-    session = get_connected_session(ctx, session_id)
+    session = await get_connected_session(ctx, session_id)
     timeout = max(int(timeout), 1)
 
     env_script = _build_env_script(session)
@@ -118,7 +119,7 @@ async def ssh_execute(
         stdin_data = None
 
     result = await _run_bounded(session, remote_command, timeout, stdin_data, display=command)
-    logger.debug(f'[{session_id}] exec exit={result["exit_code"]}: {session.redact(command)[:80]}')
+    logger.debug(f'[{session.session_id}] exec exit={result["exit_code"]}: {session.redact(command)[:80]}')
     result['stdout'] = session.redact(result['stdout'])
     result['stderr'] = session.redact(result['stderr'])
     if session.transcript.enabled:
@@ -135,8 +136,8 @@ async def ssh_execute(
 @mcp.tool(annotations=OPEN_WORLD)
 async def ssh_sudo_execute(
     ctx: Context,
-    session_id: str,
     command: str,
+    session_id: str | None = None,
     sudo_password: str = '',
     timeout: int = 120,
 ) -> ExecResult:
@@ -151,7 +152,8 @@ async def ssh_sudo_execute(
     injected as environment variables for this command.
 
     Args:
-        session_id: The session ID returned by ssh_connect.
+        session_id: The session ID returned by ssh_connect. Omit on HTTP
+            transports to log in from X-SSH-* request headers.
         command: Shell command to execute under sudo.
         sudo_password: Password for sudo prompt (empty for passwordless sudo).
         timeout: Maximum idle seconds; total wall-clock bounded to timeout + 30s (default: 120).
@@ -159,7 +161,7 @@ async def ssh_sudo_execute(
     Returns:
         ExecResult with stdout, stderr, and exit_code.
     """
-    session = get_connected_session(ctx, session_id)
+    session = await get_connected_session(ctx, session_id)
     timeout = max(int(timeout), 1)
 
     env_script = _build_env_script(session)
@@ -185,7 +187,7 @@ async def ssh_sudo_execute(
         stdin_data = None
 
     result = await _run_bounded(session, remote_command, timeout, stdin_data, display=command)
-    logger.debug(f'[{session_id}] sudo exec exit={result["exit_code"]}: {session.redact(command)[:80]}')
+    logger.debug(f'[{session.session_id}] sudo exec exit={result["exit_code"]}: {session.redact(command)[:80]}')
     result['stdout'] = session.redact(result['stdout'])
     result['stderr'] = session.redact(result['stderr'])
     if session.transcript.enabled:
