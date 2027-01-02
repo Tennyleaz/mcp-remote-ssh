@@ -11,6 +11,36 @@ import asyncio
 
 from mcp_remote_ssh.server import mcp
 
+REMOVED_TOOLS = {
+    'ssh_connect',
+    'ssh_list_sessions',
+    'ssh_sudo_execute',
+    'ssh_upload_file',
+    'ssh_download_file',
+    'ssh_load_env_file',
+    'ssh_clear_secrets',
+    'ssh_start_recording',
+    'ssh_stop_recording',
+    'ssh_get_transcript',
+    'ssh_save_transcript',
+    'ssh_forward_port',
+    'ssh_list_forwards',
+    'ssh_close_forward',
+}
+
+KEPT_TOOLS = {
+    'ssh_execute',
+    'ssh_close_session',
+    'ssh_read_remote_file',
+    'ssh_write_remote_file',
+    'ssh_list_remote_dir',
+    'ssh_shell_open',
+    'ssh_shell_send',
+    'ssh_shell_read',
+    'ssh_shell_send_control',
+    'ssh_shell_wait',
+}
+
 
 def _all_tools():
     return asyncio.run(mcp.list_tools())
@@ -35,15 +65,15 @@ def test_every_tool_sets_all_four_hints():
 def test_expected_hints_on_representative_tools():
     tools = {t.name: t.annotations for t in _all_tools()}
 
-    read_only = ['ssh_list_sessions', 'ssh_shell_read', 'ssh_read_remote_file', 'ssh_get_transcript']
+    read_only = ['ssh_shell_read', 'ssh_read_remote_file']
     for name in read_only:
         assert tools[name].read_only_hint is True, name
 
-    destructive = ['ssh_close_session', 'ssh_upload_file', 'ssh_write_remote_file', 'ssh_clear_secrets']
+    destructive = ['ssh_close_session', 'ssh_write_remote_file']
     for name in destructive:
         assert tools[name].destructive_hint is True, name
 
-    open_world = ['ssh_execute', 'ssh_sudo_execute', 'ssh_connect', 'ssh_forward_port']
+    open_world = ['ssh_execute']
     for name in open_world:
         assert tools[name].open_world_hint is True, name
 
@@ -56,3 +86,18 @@ def test_no_contradictory_hints():
         assert not (a.read_only_hint and a.destructive_hint), f'{tool.name}: read-only + destructive'
         if a.open_world_hint:
             assert not a.read_only_hint, f'{tool.name}: open-world but read-only'
+
+
+def test_gateway_tool_surface():
+    names = {t.name for t in _all_tools()}
+    assert names == KEPT_TOOLS
+    assert names.isdisjoint(REMOVED_TOOLS)
+
+
+def test_tools_do_not_accept_session_id_or_passwords():
+    for tool in _all_tools():
+        props = (tool.parameters or {}).get('properties') or {}
+        assert 'session_id' not in props, tool.name
+        assert 'password' not in props, tool.name
+        assert 'sudo_password' not in props, tool.name
+        assert 'key_path' not in props, tool.name

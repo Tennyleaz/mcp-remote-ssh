@@ -1,4 +1,4 @@
-"""Header-based SSH login and optional API_TOKEN bearer auth."""
+"""Header-based SSH login and required API_TOKEN bearer auth."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from mcp_remote_ssh import main
 from mcp_remote_ssh.header_auth import parse_header_login
 from mcp_remote_ssh.http_auth import BearerTokenMiddleware, http_middleware_for_api_token
 from mcp_remote_ssh.server.execute import ssh_execute
-from mcp_remote_ssh.session import SessionStore, SSHSession
+from mcp_remote_ssh.session import SessionStore
 
 PASSWORD = 'header-secret-pw'
 HOST = 'lab.example.com'
@@ -88,7 +88,7 @@ def http_headers(monkeypatch):
 
 class TestHeaderLoginSuccess:
     @pytest.mark.asyncio
-    async def test_omitted_session_id_logs_in_from_headers(self, mock_paramiko, http_headers):
+    async def test_tool_call_logs_in_from_headers(self, mock_paramiko, http_headers):
         store = SessionStore()
         result = await ssh_execute(_http_ctx(store), 'echo hi')
 
@@ -120,27 +120,6 @@ class TestHeaderLoginSuccess:
         await ssh_execute(ctx, 'echo two')
         assert len(mock_paramiko) == 2
         assert len(store) == 2
-
-    @pytest.mark.asyncio
-    async def test_explicit_session_id_skips_headers(self, mock_paramiko, http_headers):
-        store = SessionStore()
-        session = SSHSession(host='explicit-host', username='root')
-        transport = MagicMock()
-        transport.is_active.return_value = True
-        session.client = MagicMock()
-        session.client.get_transport.return_value = transport
-        stdin = MagicMock()
-        out = MagicMock()
-        out.read.return_value = b'explicit\n'
-        out.channel.recv_exit_status.return_value = 0
-        err = MagicMock()
-        err.read.return_value = b''
-        session.client.exec_command.return_value = (stdin, out, err)
-        await store.add(session)
-
-        result = await ssh_execute(_http_ctx(store), 'echo hi', session.session_id)
-        assert result.stdout == 'explicit\n'
-        assert mock_paramiko == []
 
     @pytest.mark.asyncio
     async def test_private_key_header_is_decoded(self, monkeypatch, http_headers):
@@ -211,11 +190,27 @@ class TestMissingHeaderFailure:
         assert len(store) == 0
 
     @pytest.mark.asyncio
-    async def test_stdio_without_session_id_fails(self, http_headers):
+    async def test_missing_http_context_fails(self, http_headers):
         http_headers['http'] = False
         store = SessionStore()
-        with pytest.raises(ValueError, match='session_id is required'):
+        with pytest.raises(ValueError, match='X-SSH-Host'):
             await ssh_execute(_http_ctx(store), 'echo hi')
+
+    @pytest.mark.asyncio
+    async def test_disallowed_host_fails(self, mock_paramiko, http_headers, monkeypatch):
+        monkeypatch.setenv('MCP_REMOTE_SSH_ALLOWED_HOSTS', 'other.example.com')
+        store = SessionStore()
+        with pytest.raises(ValueError, match='ALLOWED_HOSTS'):
+            await ssh_execute(_http_ctx(store), 'echo hi')
+        assert mock_paramiko == []
+        assert len(store) == 0
+
+    def test_session_lookup_error_does_not_list_other_sessions(self):
+        store = SessionStore()
+        with pytest.raises(ValueError, match='X-SSH-\\*') as exc:
+            store.get('deadbeef')
+        assert 'deadbeef' not in str(exc.value)
+        assert 'Active sessions' not in str(exc.value)
 
 
 async def _call_bearer(token: str, headers: list[tuple[bytes, bytes]]) -> tuple[int, bool]:
@@ -263,40 +258,26 @@ class TestBearerToken:
         assert code == 401
         assert reached is False
 
-    def test_token_unset_adds_no_middleware(self, monkeypatch):
+    def test_token_unset_refuses_middleware(self, monkeypatch):
         monkeypatch.delenv('API_TOKEN', raising=False)
-        assert http_middleware_for_api_token() == []
+        with pytest.raises(ValueError, match='API_TOKEN must be set'):
+            http_middleware_for_api_token()
 
-    def test_empty_token_adds_no_middleware(self, monkeypatch):
+    def test_empty_token_refuses_middleware(self, monkeypatch):
         monkeypatch.setenv('API_TOKEN', '   ')
-        assert http_middleware_for_api_token() == []
+        with pytest.raises(ValueError, match='API_TOKEN must be set'):
+            http_middleware_for_api_token()
 
     def test_token_set_adds_middleware(self, monkeypatch):
         monkeypatch.setenv('API_TOKEN', 's3cret-token')
         middleware = http_middleware_for_api_token()
         assert len(middleware) == 1
 
-    @pytest.mark.asyncio
-    async def test_token_unset_allows_request_without_authorization(self):
-        reached = {'ok': False}
-
-        async def inner(scope, receive, send):
-            reached['ok'] = True
-            await send({'type': 'http.response.start', 'status': 204, 'headers': []})
-            await send({'type': 'http.response.body', 'body': b''})
-
-        status = {'code': 0}
-
-        async def send(message):
-            if message['type'] == 'http.response.start':
-                status['code'] = message['status']
-
-        async def receive():
-            return {'type': 'http.request', 'body': b'', 'more_body': False}
-
-        await inner({'type': 'http', 'headers': []}, receive, send)
-        assert status['code'] == 204
-        assert reached['ok'] is True
+    def test_cli_refuses_start_without_api_token(self, monkeypatch):
+        monkeypatch.delenv('API_TOKEN', raising=False)
+        result = CliRunner().invoke(main, ['--transport', 'streamable-http'])
+        assert result.exit_code != 0
+        assert 'API_TOKEN must be set' in result.output
 
 
 class TestExposeStillRequiredWithApiToken:

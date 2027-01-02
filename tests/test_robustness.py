@@ -1,4 +1,4 @@
-"""Robustness tests: shell concurrency, transcript bounds, exec timeouts."""
+"""Robustness tests: shell concurrency and exec timeouts."""
 
 from __future__ import annotations
 
@@ -8,30 +8,8 @@ from unittest.mock import MagicMock
 import pytest
 
 from mcp_remote_ssh.server.execute import ssh_execute
-from mcp_remote_ssh.session import SSHSession, Transcript
-
-
-class TestTranscriptBounds:
-    def test_entries_capped_at_max(self):
-        t = Transcript(max_entries=5)
-        t.enabled = True
-        for i in range(8):
-            t.record('execute', command=f'cmd-{i}')
-        assert len(t.entries) == 5
-        # oldest dropped, newest kept
-        assert t.entries[0].data['command'] == 'cmd-3'
-        assert t.entries[-1].data['command'] == 'cmd-7'
-
-    def test_default_bound_is_generous(self):
-        t = Transcript()
-        assert t.max_entries == 10_000
-
-    def test_clear_reports_count(self):
-        t = Transcript(max_entries=10)
-        t.enabled = True
-        for i in range(3):
-            t.record('execute', command=f'c{i}')
-        assert t.clear() == 3
+from mcp_remote_ssh.session import SSHSession
+from tests.conftest import bind_session
 
 
 class TestShellLock:
@@ -107,14 +85,9 @@ class TestExecTimeout:
         s.client.get_transport.return_value = transport
         return s
 
-    @pytest.fixture
-    def mock_ctx(self, session):
-        ctx = MagicMock()
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        return ctx
-
     @pytest.mark.asyncio
-    async def test_timeout_closes_channels_and_raises_friendly_error(self, session, mock_ctx):
+    async def test_timeout_closes_channels_and_raises_friendly_error(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         stdin = MagicMock()
         stdout = MagicMock()
         stdout.read.side_effect = TimeoutError()
@@ -122,14 +95,15 @@ class TestExecTimeout:
         session.client.exec_command.return_value = (stdin, stdout, stderr)
 
         with pytest.raises(RuntimeError, match='timed out after 30s'):
-            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
+            await ssh_execute(MagicMock(), 'sleep 999', timeout=30)
 
         # the exec channel must not leak
         stdin.channel.close.assert_called_once()
         stdout.channel.close.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_normal_execution_unaffected(self, session, mock_ctx):
+    async def test_normal_execution_unaffected(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         stdin = MagicMock()
         stdout = MagicMock()
         stdout.read.return_value = b'ok\n'
@@ -138,6 +112,6 @@ class TestExecTimeout:
         stderr.read.return_value = b''
         session.client.exec_command.return_value = (stdin, stdout, stderr)
 
-        result = await ssh_execute(mock_ctx, 'echo ok', session.session_id)
+        result = await ssh_execute(MagicMock(), 'echo ok')
         assert result.stdout == 'ok\n'
         stdin.channel.close.assert_not_called()

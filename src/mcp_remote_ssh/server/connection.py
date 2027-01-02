@@ -8,9 +8,9 @@ import paramiko
 from fastmcp import Context
 from loguru import logger
 
-from mcp_remote_ssh.models import SessionSummary
+from mcp_remote_ssh.config import get_host_key_policy, get_known_hosts_path
 from mcp_remote_ssh.server import mcp
-from mcp_remote_ssh.server.helpers import DESTRUCTIVE, OPEN_WORLD, READ_ONLY, get_store, run_sync
+from mcp_remote_ssh.server.helpers import DESTRUCTIVE, get_store, resolve_existing_session, run_sync
 from mcp_remote_ssh.session import SSHSession
 
 # Serializes known_hosts access across concurrent first-time connections so
@@ -20,7 +20,7 @@ from mcp_remote_ssh.session import SSHSession
 # saves new keys to known_hosts DURING connect().
 _KNOWN_HOSTS_LOCK = threading.RLock()
 
-_VALID_POLICIES = ('tofu', 'strict', 'ignore')
+_VALID_POLICIES = ('tofu', 'strict')
 
 
 def _prepare_known_hosts(path: Path) -> None:
@@ -37,12 +37,7 @@ def _apply_host_key_policy(client: paramiko.SSHClient, policy: str, known_hosts:
       rejected (paramiko raises BadHostKeyException).
     - 'strict': only hosts already present in known_hosts may connect
       (paramiko RejectPolicy for unknown keys, BadHostKeyException on change).
-    - 'ignore': legacy behavior for ephemeral/reimaged lab hosts (Beaker, CI)
-      -- accept any key, no persistence, MITM risk accepted.
     """
-    if policy == 'ignore':
-        client.set_missing_host_key_policy(paramiko.AutoAddPolicy())  # noqa: S507
-        return
     with _KNOWN_HOSTS_LOCK:
         _prepare_known_hosts(known_hosts)
         client.load_host_keys(str(known_hosts))
@@ -63,22 +58,21 @@ async def open_ssh_session(
     key_path: str = '',
     pkey: paramiko.PKey | None = None,
     timeout: int = 60,
-    host_key_policy: str = 'tofu',
+    host_key_policy: str = '',
     known_hosts_path: str = '',
-    allow_agent_fallback: bool = True,
+    allow_agent_fallback: bool = False,
 ) -> SSHSession:
     """Open an SSH connection and return an unstored SSHSession.
 
-    Shared by ``ssh_connect`` and header-based login so both paths keep the
-    same TOFU / known_hosts behaviour. Header login sets
-    ``allow_agent_fallback=False`` so missing header credentials never fall
-    back to the agent or default key files.
+    Header login is the only public path. ``allow_agent_fallback`` stays
+    false so missing header credentials never fall back to the agent or
+    default key files.
     """
-    policy = host_key_policy.strip().lower()
+    policy = (host_key_policy or get_host_key_policy()).strip().lower()
     if policy not in _VALID_POLICIES:
-        msg = f'host_key_policy must be one of {", ".join(_VALID_POLICIES)}; got {host_key_policy!r}'
+        msg = f'host_key_policy must be one of {", ".join(_VALID_POLICIES)}; got {policy!r}'
         raise ValueError(msg)
-    known_hosts = Path(known_hosts_path).expanduser() if known_hosts_path else Path.home() / '.ssh' / 'known_hosts'
+    known_hosts = Path(known_hosts_path).expanduser() if known_hosts_path else get_known_hosts_path()
 
     session = SSHSession(host=host, username=username, port=port)
 
@@ -106,11 +100,6 @@ async def open_ssh_session(
 
     def _connect() -> None:
         try:
-            if policy == 'ignore':
-                # no file access; just accept any key (legacy lab mode)
-                _apply_host_key_policy(session.client, policy, known_hosts)
-                session.client.connect(**connect_kwargs)
-                return
             # Hold the known_hosts lock across policy setup AND connect: the
             # AutoAddPolicy save inside connect() must not interleave with another
             # first-time connect's known_hosts write (last writer would silently
@@ -126,99 +115,27 @@ async def open_ssh_session(
             raise RuntimeError(msg) from exc
 
     await run_sync(_connect)
+    session.touch()
     return session
 
 
-@mcp.tool(annotations=OPEN_WORLD)
-async def ssh_connect(
-    ctx: Context,
-    host: str,
-    username: str = 'root',
-    password: str = '',
-    key_path: str = '',
-    port: int = 22,
-    timeout: int = 60,
-    record: bool = False,
-    host_key_policy: str = 'tofu',
-    known_hosts_path: str = '',
-) -> SessionSummary:
-    """Connect to a remote host via SSH. Returns a session_id for use with all
-    other tools. Supports password and key-based authentication.
-
-    Host keys are verified trust-on-first-use by default: the first connection
-    to a host trusts and remembers its key; a changed key afterwards is
-    rejected as a possible MITM. For reimaged/ephemeral lab hosts (Beaker, CI)
-    whose keys change on every provision, pass host_key_policy='ignore'.
-
-    Args:
-        host: Hostname or IP address of the remote server.
-        username: SSH username (default: root).
-        password: Password for authentication. Leave empty for key-based auth.
-        key_path: Path to SSH private key file. Leave empty for password auth.
-        port: SSH port (default: 22).
-        timeout: Connection timeout in seconds (default: 60).
-        record: Start transcript recording immediately on connect (default: False).
-        host_key_policy: 'tofu' (default) trust-on-first-use with persistence,
-            'strict' only pre-known hosts, 'ignore' accept any key (legacy lab mode).
-        known_hosts_path: known_hosts file to use (default: ~/.ssh/known_hosts).
-
-    Returns:
-        SessionSummary with session_id, host, and connection status.
-    """
-    store = get_store(ctx)
-    session = await open_ssh_session(
-        host=host,
-        username=username,
-        port=port,
-        password=password,
-        key_path=key_path,
-        timeout=timeout,
-        host_key_policy=host_key_policy,
-        known_hosts_path=known_hosts_path,
-    )
-
-    if record:
-        session.transcript.enabled = True
-        session.transcript.record('connect', host=host, username=username, port=port)
-
-    await store.add(session)
-    logger.info(f'Connected to {username}@{host}:{port} as session {session.session_id}')
-    return SessionSummary(**session.summary())
-
-
-@mcp.tool(annotations=READ_ONLY)
-async def ssh_list_sessions(ctx: Context) -> list[SessionSummary]:
-    """List all active SSH sessions with their connection status and details.
-
-    Returns:
-        List of SessionSummary objects.
-    """
-    store = get_store(ctx)
-    return [SessionSummary(**s) for s in store.list_all()]
-
-
 @mcp.tool(annotations=DESTRUCTIVE)
-async def ssh_close_session(ctx: Context, session_id: str | None = None) -> str:
-    """Close an SSH session and release all its resources (shell, SFTP,
-    port forwards). WARNING: this kills any running processes in the session.
-
-    Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to close the header-derived session for this client.
+async def ssh_close_session(ctx: Context) -> str:
+    """Close the SSH session bound to the current request headers and release
+    its resources (shell and SFTP). WARNING: this kills any running processes
+    in the session.
 
     Returns:
         Confirmation message.
     """
-    from mcp_remote_ssh.server.helpers import resolve_session
-
     store = get_store(ctx)
-    session = await resolve_session(ctx, session_id)
+    session = await resolve_existing_session(ctx)
+    if session is None:
+        return 'No active SSH session for the configured headers.'
     sid = session.session_id
-    if session.transcript.enabled:
-        session.transcript.record('disconnect', host=session.host, entries=len(session.transcript.entries))
     errors = session.close()
     await store.remove(sid)
     logger.info(f'Closed session {sid} to {session.host}')
     if errors:
-        return f'Session {sid} closed with warnings: {"; ".join(errors)}'
-    return f'Session {sid} to {session.host} closed.'
+        return f'Session to {session.host} closed with warnings: {"; ".join(errors)}'
+    return f'Session to {session.host} closed.'

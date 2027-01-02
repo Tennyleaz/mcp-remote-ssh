@@ -2,13 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
-from unittest.mock import MagicMock
 
 import pytest
 
-from mcp_remote_ssh.server.secrets import ssh_clear_secrets
 from mcp_remote_ssh.session import SSHSession
 
 
@@ -141,16 +138,7 @@ class TestDerivedFormRedaction:
         s = self._session()
         assert set(s._secrets.keys()) == {'TOKEN'}
 
-    def test_clear_secrets_removes_derived_forms(self):
-        s = self._session()
-        ctx = MagicMock()
-        ctx.request_context.lifespan_context.sessions.get.return_value = s
-        result = asyncio.run(ssh_clear_secrets(ctx, 'x'))
-        assert 'Cleared 4' in result  # literal + 3 derived forms
-        encoded = base64.b64encode(self.SECRET.encode()).decode()
-        assert s.redact(f'leaked: {encoded}') == f'leaked: {encoded}'
-
-    def test_sudo_password_derived_forms_registered(self):
+    def test_header_password_derived_forms_registered(self):
         s = SSHSession(host='h', username='root')
         s.register_secret_value(self.SECRET)
         encoded = base64.b64encode(self.SECRET.encode()).decode()

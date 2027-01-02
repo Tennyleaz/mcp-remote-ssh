@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import functools
 import importlib.util
-import shlex
 from typing import Any
 
 from fastmcp.exceptions import ToolError
@@ -11,6 +10,7 @@ from loguru import logger
 from mcp_types import ElicitRequest, ElicitRequestFormParams, InputRequiredResult, ToolAnnotations
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
+from mcp_remote_ssh.config import host_is_allowed
 from mcp_remote_ssh.session import SSHSession
 
 # True when the optional `mcp-remote-ssh[tasks]` extra is installed. Tools may
@@ -52,10 +52,10 @@ IDEMPOTENT = ToolAnnotations(
     open_world_hint=False,
 )
 
-
-def get_session(ctx: Any, session_id: str) -> SSHSession:
-    """Retrieve an SSH session from the lifespan context."""
-    return ctx.request_context.lifespan_context.sessions.get(session_id)
+_HEADER_REQUIRED = (
+    'SSH login is taken only from HTTP request headers. Confirm the MCP client '
+    'has set X-SSH-Host, X-SSH-User, and X-SSH-Password or X-SSH-Private-Key.'
+)
 
 
 def get_store(ctx: Any):
@@ -63,28 +63,52 @@ def get_store(ctx: Any):
     return ctx.request_context.lifespan_context.sessions
 
 
-async def resolve_session(ctx: Any, session_id: str | None) -> SSHSession:
-    """Resolve an explicit session_id, or lazily open a header-derived session.
+def _header_login_material(ctx: Any):
+    from mcp_remote_ssh.header_auth import (
+        http_request_available,
+        mcp_client_scope,
+        parse_header_login,
+        read_request_headers,
+    )
 
-    When ``session_id`` is provided the existing ssh_connect flow is used
-    unchanged. When it is omitted, SSH login is taken only from HTTP
-    request headers; missing headers fail immediately with no fallback.
-    """
-    if session_id:
-        return get_session(ctx, session_id)
-    return await _get_or_create_header_session(ctx)
+    if not http_request_available():
+        raise ValueError(_HEADER_REQUIRED)
+
+    headers = read_request_headers()
+    login = parse_header_login(headers)
+    if not host_is_allowed(login.host):
+        msg = f'Host {login.host!r} is not in MCP_REMOTE_SSH_ALLOWED_HOSTS'
+        raise ValueError(msg)
+    reuse_key = login.reuse_key(mcp_client_scope(headers))
+    return login, reuse_key
 
 
-async def get_connected_session(ctx: Any, session_id: str | None) -> SSHSession:
+async def resolve_session(ctx: Any) -> SSHSession:
+    """Open or reuse the SSH session bound to the current request headers."""
+    session = await _get_or_create_header_session(ctx)
+    session.touch()
+    return session
+
+
+async def resolve_existing_session(ctx: Any) -> SSHSession | None:
+    """Return the header-bound session if it already exists; do not connect."""
+    _login, reuse_key = _header_login_material(ctx)
+    session = get_store(ctx).get_by_header_key(reuse_key)
+    if session is not None:
+        session.touch()
+    return session
+
+
+async def get_connected_session(ctx: Any) -> SSHSession:
     """Retrieve an SSH session and raise if it is no longer connected."""
-    session = await resolve_session(ctx, session_id)
+    session = await resolve_session(ctx)
     require_connected(session)
     return session
 
 
-async def get_shell_session(ctx: Any, session_id: str | None) -> SSHSession:
+async def get_shell_session(ctx: Any) -> SSHSession:
     """Retrieve an SSH session and raise if it has no interactive shell."""
-    session = await resolve_session(ctx, session_id)
+    session = await resolve_session(ctx)
     require_shell(session)
     return session
 
@@ -92,36 +116,16 @@ async def get_shell_session(ctx: Any, session_id: str | None) -> SSHSession:
 def require_connected(session: SSHSession) -> None:
     """Raise if the SSH session is no longer connected."""
     if not session.is_connected:
-        msg = (
-            f'SSH session {session.session_id} to {session.host} is disconnected. '
-            'Use ssh_connect to establish a new connection, or retry the tool '
-            'without session_id so header login can reconnect.'
-        )
+        msg = f'SSH session to {session.host} is disconnected. Retry the tool so header login can reconnect.'
         raise RuntimeError(msg)
 
 
 async def _get_or_create_header_session(ctx: Any) -> SSHSession:
     """Open or reuse an SSH session from the current HTTP request headers."""
-    from mcp_remote_ssh.header_auth import (
-        http_request_available,
-        load_private_key,
-        mcp_client_scope,
-        parse_header_login,
-        read_request_headers,
-    )
+    from mcp_remote_ssh.header_auth import load_private_key
     from mcp_remote_ssh.server.connection import open_ssh_session
 
-    if not http_request_available():
-        msg = (
-            'session_id is required unless the MCP server is reached over HTTP '
-            '(streamable-http or sse) with X-SSH-Host, X-SSH-User, and '
-            'X-SSH-Password or X-SSH-Private-Key headers.'
-        )
-        raise ValueError(msg)
-
-    headers = read_request_headers()
-    login = parse_header_login(headers)
-    reuse_key = login.reuse_key(mcp_client_scope(headers))
+    login, reuse_key = _header_login_material(ctx)
     store = get_store(ctx)
 
     async with store.header_connect_lock:
@@ -163,7 +167,7 @@ async def _get_or_create_header_session(ctx: Any) -> SSHSession:
 def require_shell(session: SSHSession) -> None:
     """Raise if the session has no interactive shell open."""
     if not session.has_shell:
-        msg = f'No interactive shell on session {session.session_id}. Use ssh_shell_open to start one.'
+        msg = 'No interactive shell on this connection. Use ssh_shell_open to start one.'
         raise RuntimeError(msg)
 
 
@@ -171,18 +175,6 @@ async def run_sync(fn, /, *args, **kwargs):
     """Run a blocking callable in the default thread-pool executor."""
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, functools.partial(fn, *args, **kwargs))
-
-
-async def inject_secrets_into_shell(session: SSHSession, secrets: dict[str, str] | None = None) -> None:
-    """Export secrets into the open interactive shell via builtins.
-    Using heredoc + read: no fork, value never in /proc/*/cmdline.
-    Defaults to all loaded secrets; pass a subset to inject only those."""
-    for key, value in (session._secrets if secrets is None else secrets).items():
-        cmd = f'read -r {key} <<< {shlex.quote(value)} && export {key}\n'
-        await run_sync(session.shell_send, cmd)
-    await asyncio.sleep(0.5)
-    # Drain the injection output silently (don't return it to caller)
-    await run_sync(session.shell_read)
 
 
 # --- Destructive-operation confirmation (MRTR, SEP-2322) -------------------

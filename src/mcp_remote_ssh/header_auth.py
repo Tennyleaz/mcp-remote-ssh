@@ -2,6 +2,7 @@
 
 Credentials travel only in the MCP client's HTTP header config, never in
 tool arguments, so they stay out of the LLM context and conversation logs.
+This is the only SSH login path.
 """
 
 from __future__ import annotations
@@ -73,7 +74,7 @@ def http_request_available() -> bool:
 
 
 def read_request_headers() -> dict[str, str]:
-    """Return current HTTP headers (lowercase names). Empty on stdio."""
+    """Return current HTTP headers (lowercase names)."""
     return get_http_headers(include={'mcp-session-id'})
 
 
@@ -85,7 +86,7 @@ def parse_header_login(headers: dict[str, str] | None = None) -> HeaderLogin:
     """Build a HeaderLogin from request headers or raise ValueError.
 
     Missing host/user or missing auth fails immediately. There is no
-    fallback to ssh_connect arguments, the SSH agent, or default keys.
+    fallback to tool arguments, the SSH agent, or default keys.
     """
     if headers is None:
         headers = read_request_headers()

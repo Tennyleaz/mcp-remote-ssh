@@ -1,8 +1,8 @@
-"""Optional fixed bearer-token gate for HTTP transports.
+"""Required bearer-token gate for HTTP transports.
 
-When the ``API_TOKEN`` environment variable is set, every HTTP request must
-carry ``Authorization: Bearer <API_TOKEN>``. The token authenticates access
-to the MCP server only; it is never mapped to an SSH account or host.
+Every HTTP request must carry ``Authorization: Bearer <API_TOKEN>``. The
+token authenticates access to the MCP server only; it is never mapped to
+an SSH account or host.
 """
 
 from __future__ import annotations
@@ -18,8 +18,17 @@ _UNAUTHORIZED_BODY = b'{"error":"unauthorized"}'
 
 
 def get_api_token() -> str:
-    """Return the configured API token, or empty when auth is disabled."""
+    """Return the configured API token, or empty when unset."""
     return os.environ.get('API_TOKEN', '').strip()
+
+
+def require_api_token() -> str:
+    """Return the API token or raise if the HTTP gateway cannot start."""
+    token = get_api_token()
+    if not token:
+        msg = 'API_TOKEN must be set; HTTP transports refuse to start without a bearer token'
+        raise ValueError(msg)
+    return token
 
 
 def tokens_match(provided: str, expected: str) -> bool:
@@ -74,13 +83,8 @@ async def _send_unauthorized(send: Send) -> None:
 
 
 def http_middleware_for_api_token() -> list[Any]:
-    """Starlette middleware list for ``run_http_async`` / ``http_app``.
-
-    Empty when ``API_TOKEN`` is unset so HTTP behaviour stays unchanged.
-    """
-    token = get_api_token()
-    if not token:
-        return []
+    """Starlette middleware list for ``run_http_async`` / ``http_app``."""
+    token = require_api_token()
     from starlette.middleware import Middleware
 
     return [Middleware(BearerTokenMiddleware, token=token)]

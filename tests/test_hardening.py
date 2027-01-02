@@ -9,9 +9,9 @@ import pytest
 from click.testing import CliRunner
 
 from mcp_remote_ssh import main
-from mcp_remote_ssh.server.execute import ssh_execute, ssh_sudo_execute
-from mcp_remote_ssh.server.secrets import ssh_clear_secrets
+from mcp_remote_ssh.server.execute import ssh_execute
 from mcp_remote_ssh.session import SSHSession
+from tests.conftest import bind_session
 
 PASSWORD = 'S3cr3t-Pw!9'
 
@@ -23,12 +23,6 @@ def _mock_session() -> SSHSession:
     s.client = MagicMock()
     s.client.get_transport.return_value = transport
     return s
-
-
-def _mock_ctx(session):
-    ctx = MagicMock()
-    ctx.request_context.lifespan_context.sessions.get.return_value = session
-    return ctx
 
 
 def _wire_exec(session, stdout=b'ok\n', stderr=b'', read_delay: float = 0):
@@ -50,68 +44,24 @@ class TestHttpExposureGuard:
         host_param = next(p for p in main.params if p.name == 'host')
         assert host_param.default == '127.0.0.1'
 
-    def test_non_loopback_http_refused_without_expose(self):
+    def test_default_transport_is_streamable_http(self):
+        transport = next(p for p in main.params if p.name == 'transport')
+        assert transport.default == 'streamable-http'
+        assert 'stdio' not in transport.type.choices
+
+    def test_non_loopback_http_refused_without_expose(self, monkeypatch):
+        monkeypatch.setenv('API_TOKEN', 's3cret-token')
         result = CliRunner().invoke(main, ['--transport', 'streamable-http', '--host', '0.0.0.0'])
         assert result.exit_code != 0
         assert 'Refusing to bind' in result.output
         assert '--expose' in result.output
 
-    def test_stdio_is_unaffected_by_guard(self):
-        """stdio needs no host and must never hit the guard (it would start
-        the server, so we only verify the guard logic via the refusal path
-        above and the default above)."""
-        assert 'stdio' in main.params[0].type.choices
 
-
-class TestClearSecretsClearsBothRegistries:
-    @pytest.mark.asyncio
-    async def test_sudo_password_redaction_also_cleared(self):
-        """The tool's contract: after ssh_clear_secrets NOTHING is redacted
-        anymore -- including redaction-only values like sudo passwords."""
+class TestHeaderSecretRedaction:
+    def test_header_password_is_redacted(self):
         session = _mock_session()
         session.register_secret_value(PASSWORD)
         assert session.redact(f'pw={PASSWORD}') == 'pw=***'
-
-        result = await ssh_clear_secrets(_mock_ctx(session), session.session_id)
-        # literal + 3 derived encodings (base64/hex/reversed) of the password
-        assert 'Cleared 4' in result
-        assert session.redact(f'pw={PASSWORD}') == f'pw={PASSWORD}'
-
-    @pytest.mark.asyncio
-    async def test_count_includes_both_registries(self):
-        session = _mock_session()
-        session._secrets = {'A': 'a', 'B': 'b'}  # short values: no derived forms
-        session.register_secret_value(PASSWORD)  # 11 chars: +3 derived forms
-        result = await ssh_clear_secrets(_mock_ctx(session), session.session_id)
-        assert 'Cleared 6' in result
-
-
-class TestTranscriptCommandRedaction:
-    @pytest.mark.asyncio
-    async def test_sudo_password_in_command_redacted_from_transcript(self):
-        """An agent that embeds the sudo password in the command string must
-        not be able to leak it back out via the transcript."""
-        session = _mock_session()
-        session.transcript.enabled = True
-        _wire_exec(session)
-        ctx = _mock_ctx(session)
-
-        await ssh_sudo_execute(ctx, f'echo {PASSWORD} | wall', session.session_id, sudo_password=PASSWORD)
-        entry = session.transcript.entries[0]
-        assert PASSWORD not in entry.data['command']
-        assert '***' in entry.data['command']
-
-    @pytest.mark.asyncio
-    async def test_env_secret_in_command_redacted_from_transcript(self):
-        session = _mock_session()
-        session._secrets = {'TOKEN': 'tok-xyz'}
-        session.transcript.enabled = True
-        _wire_exec(session)
-        ctx = _mock_ctx(session)
-
-        await ssh_execute(ctx, 'curl -H tok-xyz http://x', session.session_id)
-        entry = session.transcript.entries[0]
-        assert 'tok-xyz' not in entry.data['command']
 
 
 class TestTotalWallClockBound:
@@ -121,12 +71,12 @@ class TestTotalWallClockBound:
         continuously must still be bounded by the wall-clock limit."""
         monkeypatch.setattr('mcp_remote_ssh.server.execute._WALL_CLOCK_GRACE_S', 0.2)
         session = _mock_session()
+        bind_session(monkeypatch, session)
         # stdout.read blocks far beyond the bound
         _wire_exec(session, read_delay=5.0)
-        ctx = _mock_ctx(session)
 
         with pytest.raises(RuntimeError, match='total wall-clock limit'):
-            await ssh_execute(ctx, 'yes | tee /dev/null', session.session_id, timeout=1)
+            await ssh_execute(MagicMock(), 'yes | tee /dev/null', timeout=1)
 
 
 class TestEnvClamping:
@@ -145,13 +95,13 @@ class TestEnvClamping:
 
 class TestParamFloors:
     @pytest.mark.asyncio
-    async def test_execute_timeout_floor(self):
+    async def test_execute_timeout_floor(self, monkeypatch):
         """timeout=0 must not reach paramiko as a zero channel timeout."""
         session = _mock_session()
+        bind_session(monkeypatch, session)
         _wire_exec(session)
-        ctx = _mock_ctx(session)
 
-        await ssh_execute(ctx, 'true', session.session_id, timeout=0)
+        await ssh_execute(MagicMock(), 'true', timeout=0)
         assert session.client.exec_command.call_args[1]['timeout'] == 1
 
 
@@ -201,38 +151,33 @@ class TestLiveTestFollowups:
         s.client.get_transport.return_value = transport
         return s
 
-    @pytest.fixture
-    def mock_ctx(self, session):
-        ctx = MagicMock()
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        return ctx
-
     @pytest.mark.asyncio
-    async def test_output_fields_pretruncated_valid_json(self, session, mock_ctx):
+    async def test_output_fields_pretruncated_valid_json(self, session, monkeypatch):
         """stdout/stderr are capped BEFORE serialization, so a flooding
         command yields a complete, parseable result with a marker -- the
         response-limiting middleware never has to cut the JSON mid-string."""
         from mcp_remote_ssh.server.execute import _FIELD_BUDGET, ssh_execute
 
-        stdin, out, err = _wire_exec(session, stdout=b'x' * (_FIELD_BUDGET * 3))
-        result = await ssh_execute(mock_ctx, 'flood', session.session_id)
+        bind_session(monkeypatch, session)
+        _wire_exec(session, stdout=b'x' * (_FIELD_BUDGET * 3))
+        result = await ssh_execute(MagicMock(), 'flood')
         assert len(result.stdout) < _FIELD_BUDGET + 200
         assert 'truncated' in result.stdout
         assert result.exit_code == 0  # full structured result, not mid-cut JSON
 
     @pytest.mark.asyncio
-    async def test_timeout_error_names_user_command(self, session, mock_ctx, monkeypatch):
+    async def test_timeout_error_names_user_command(self, session, monkeypatch):
         """With secrets loaded the remote command is a 'bash' wrapper; the
         timeout error must name the USER's command, not the wrapper."""
         session._secrets = {'TOKEN': 'tok'}
-        stdin, out, err = _wire_exec(session)
-        out.read.side_effect = TimeoutError()
+        bind_session(monkeypatch, session)
+        _wire_exec(session)
+        session.client.exec_command.return_value[1].read.side_effect = TimeoutError()
 
         with pytest.raises(RuntimeError, match=r'sleep 999'):
-            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
-        # the wrapper must not be what the user sees
+            await ssh_execute(MagicMock(), 'sleep 999', timeout=30)
         try:
-            await ssh_execute(mock_ctx, 'sleep 999', session.session_id, timeout=30)
+            await ssh_execute(MagicMock(), 'sleep 999', timeout=30)
         except RuntimeError as e:
             assert ': bash' not in str(e)
 
@@ -241,18 +186,20 @@ class TestLiveTestFollowups:
         """DNS/socket failures must carry the hostname for context."""
         import socket
 
-        store = MagicMock()
-        store.add = MagicMock()
-        monkeypatch.setattr('mcp_remote_ssh.server.connection.get_store', lambda ctx: store)
-
         def _fail(*args, **kwargs):
             raise socket.gaierror(-2, 'Name or service not known')
 
         monkeypatch.setattr('paramiko.SSHClient.connect', _fail)
-        from mcp_remote_ssh.server.connection import ssh_connect as sc
+        from mcp_remote_ssh.server.connection import open_ssh_session
 
         with pytest.raises(RuntimeError, match='no-such-host.invalid'):
-            await sc(MagicMock(), 'no-such-host.invalid', timeout=5)
+            await open_ssh_session(
+                host='no-such-host.invalid',
+                username='root',
+                password='x',
+                timeout=5,
+                known_hosts_path=str(__import__('tempfile').mkdtemp()),
+            )
 
     @staticmethod
     def _live_sftp():
@@ -263,19 +210,21 @@ class TestLiveTestFollowups:
         return sftp
 
     @pytest.mark.asyncio
-    async def test_sftp_read_error_names_path(self, session, mock_ctx):
+    async def test_sftp_read_error_names_path(self, session, monkeypatch):
         from mcp_remote_ssh.server.sftp import ssh_read_remote_file
 
+        bind_session(monkeypatch, session)
         session._sftp = self._live_sftp()
         session._sftp.open.side_effect = FileNotFoundError(2, 'No such file')
         with pytest.raises(RuntimeError, match='/tmp/missing/dir/file.txt'):
-            await ssh_read_remote_file(mock_ctx, '/tmp/missing/dir/file.txt', session.session_id)
+            await ssh_read_remote_file(MagicMock(), '/tmp/missing/dir/file.txt')
 
     @pytest.mark.asyncio
-    async def test_sftp_write_error_names_path_with_hint(self, session, mock_ctx):
+    async def test_sftp_write_error_names_path_with_hint(self, session, monkeypatch):
         from mcp_remote_ssh.server.sftp import ssh_write_remote_file
 
+        bind_session(monkeypatch, session)
         session._sftp = self._live_sftp()
         session._sftp.open.side_effect = FileNotFoundError(2, 'No such file')
         with pytest.raises(RuntimeError, match=r'/tmp/no-dir/x\.txt.*parent directory may not exist'):
-            await ssh_write_remote_file(mock_ctx, '/tmp/no-dir/x.txt', 'data', session.session_id, confirm=False)
+            await ssh_write_remote_file(MagicMock(), '/tmp/no-dir/x.txt', 'data', confirm=False)

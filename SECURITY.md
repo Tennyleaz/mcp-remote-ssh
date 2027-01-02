@@ -25,21 +25,22 @@ You should receive an acknowledgement within 48 hours. A fix will be developed p
 
 ## Security Model
 
-This MCP server provides SSH access to remote hosts for AI agents. The security design:
+This MCP server is an HTTP gateway that gives AI agents SSH access to a host selected by the operator. The security design:
 
-- **Secret redaction**: Loaded secrets are automatically stripped from all tool responses (literal match only)
-- **Stdin injection**: Secrets are fed to exec channels via stdin, not command-line arguments (invisible to `ps aux`)
-- **Shell builtins**: Interactive shell injection uses `read`/`export` builtins (no child process spawned)
-- **Local file only**: Secret env files are read from the MCP server's local filesystem, never from the remote host
-- **Header SSH login**: On HTTP transports, SSH credentials can be supplied in `X-SSH-*` request headers so they never enter tool arguments or the LLM context. Header passwords/passphrases/keys are redacted from tool output
-- **Optional `API_TOKEN`**: When set, HTTP requests must present `Authorization: Bearer <API_TOKEN>`. This authenticates the MCP endpoint only; it does not select an SSH account. Non-loopback binds still require `--expose`
+- **Header SSH login**: SSH credentials are supplied only in `X-SSH-*` request headers so they never enter tool arguments or the LLM context. Header passwords/passphrases/keys are redacted from tool output
+- **Required `API_TOKEN`**: Every HTTP request must present `Authorization: Bearer <API_TOKEN>`. This authenticates the MCP endpoint only; it does not select an SSH account. Non-loopback binds still require `--expose`
+- **Secret redaction**: Header secrets are stripped from tool responses (literal match, plus base64/hex/reversed forms for values ≥ 8 characters)
+- **Session isolation**: Tools never accept a caller-supplied session id. Each request is bound to the current headers, so one client cannot list or attach to another client's SSH session
+- **Host allowlist**: Optional `MCP_REMOTE_SSH_ALLOWED_HOSTS` restricts which hosts the gateway will contact
+- **Idle reaping**: Unused SSH sessions are closed after `MCP_REMOTE_SSH_IDLE_TTL`
 
 ### Known Limitations
 
-- Redaction is literal-match only — encoding/transformation attacks (base64, rev, hex) bypass it
-- `AutoAddPolicy` is used for SSH host keys (accepts unknown hosts without verification) — intentional for ephemeral lab environments
+- Redaction cannot catch arbitrary transformations (substring slicing, character-by-character emission)
+- TOFU still accepts a MITM on the very first connection to a genuinely new host
 - An adversarial LLM that deliberately tries to exfiltrate secrets is out of scope for MCP-layer defenses
-- Session transcripts are returned to the LLM via `ssh_get_transcript`. Loaded secret values are redacted in recorded execute/sudo output and shell I/O; encoding/transformation still bypasses redaction. Closing the session discards the transcript — save with `ssh_save_transcript` first
+- Header credentials are only as safe as the HTTP hop; use TLS and do not log `Authorization` or `X-SSH-*`
+- The MCP client must keep header values out of the model context; pasting secrets into chat bypasses this design
 
 ## Dependencies
 

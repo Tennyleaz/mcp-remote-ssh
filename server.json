@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.faizbawa/mcp-remote-ssh",
   "title": "Remote SSH",
-  "description": "MCP server giving AI agents full SSH access — persistent sessions, structured command output, SFTP file transfer, port forwarding, session transcript recording, and secret-safe environment variable injection with automatic output redaction.",
+  "description": "HTTP MCP gateway giving AI agents SSH access with header-only login, structured command output, remote file access, and automatic output redaction.",
   "websiteUrl": "https://github.com/faizbawa/mcp-remote-ssh",
   "repository": {
     "url": "https://github.com/faizbawa/mcp-remote-ssh",
@@ -17,7 +17,7 @@
       "version": "0.5.1",
       "runtimeHint": "uvx",
       "transport": {
-        "type": "stdio"
+        "type": "streamable-http"
       },
       "environmentVariables": []
     }

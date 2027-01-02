@@ -18,6 +18,7 @@ from mcp_remote_ssh.server.helpers import _is_modern_protocol, request_confirmat
 from mcp_remote_ssh.server.sftp import ssh_write_remote_file
 from mcp_remote_ssh.server.shell import ssh_shell_wait
 from mcp_remote_ssh.session import SSHSession
+from tests.conftest import bind_session
 
 MODERN = '2026-07-28'
 LEGACY = '2025-06-18'
@@ -74,16 +75,16 @@ class TestServerWiring:
 
     def test_instructions_shipped(self):
         assert mcp.instructions and 'Remote SSH usage' in mcp.instructions
+        assert 'X-SSH-Host' in mcp.instructions
+        assert 'Never ask the' in mcp.instructions
 
     def test_structured_output_schemas_declared(self):
         tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
-        connect_schema = tools['ssh_connect'].output_schema
-        assert connect_schema is not None
-        assert 'session_id' in connect_schema['properties']
-        forward_schema = tools['ssh_forward_port'].output_schema
-        assert 'forward_id' in forward_schema['properties']
-        list_forwards = tools['ssh_list_forwards'].output_schema['properties']['result']
-        assert 'forward_id' in list_forwards['items']['properties']
+        execute_schema = tools['ssh_execute'].output_schema
+        # Response limiting nulls unbounded schemas; ExecResult is still the
+        # runtime return type. Confirm the tool exists.
+        assert 'ssh_execute' in tools
+        assert execute_schema is None
 
     def test_response_limited_tools_lose_schema_by_design(self):
         """ResponseLimitingMiddleware nulls outputSchema for the tools it
@@ -91,7 +92,7 @@ class TestServerWiring:
         limiter is scoped so only unbounded-output tools lose theirs."""
         tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
         assert tools['ssh_execute'].output_schema is None
-        assert tools['ssh_get_transcript'].output_schema is None
+        assert tools['ssh_read_remote_file'].output_schema is None
 
 
 class TestEraDetection:
@@ -174,65 +175,60 @@ class TestWriteConfirmation:
         return _sftp_session()
 
     @pytest.mark.asyncio
-    async def test_write_unconfirmed_returns_question_without_writing(self, session):
+    async def test_write_unconfirmed_returns_question_without_writing(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         ctx = modern_ctx(responses=None)
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
+        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content')
         assert isinstance(result, InputRequiredResult)
         session._sftp.open.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_write_confirmed_writes(self, session):
+    async def test_write_confirmed_writes(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         ctx = modern_ctx(responses={'confirm': accepted()})
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
+        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content')
         assert isinstance(result, str) and 'Wrote' in result
         session._sftp.open.assert_called_once_with('/etc/app/config', 'w')
 
     @pytest.mark.asyncio
-    async def test_write_confirm_false_skips_guard(self, session):
+    async def test_write_confirm_false_skips_guard(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         ctx = modern_ctx(responses=None)  # would ask, but confirm=False
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(
-            ctx, '/etc/app/config', 'new content', session.session_id, confirm=False
-        )
+        result = await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', confirm=False)
         assert 'Wrote' in result
 
     @pytest.mark.asyncio
-    async def test_write_declined_raises(self, session):
+    async def test_write_declined_raises(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         ctx = modern_ctx(responses={'confirm': declined()})
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
         with pytest.raises(ToolError, match='cancelled'):
-            await ssh_write_remote_file(ctx, '/etc/app/config', 'new content', session.session_id)
+            await ssh_write_remote_file(ctx, '/etc/app/config', 'new content')
         session._sftp.open.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_append_skips_confirmation(self, session):
+    async def test_append_skips_confirmation(self, session, monkeypatch):
+        bind_session(monkeypatch, session)
         ctx = modern_ctx(responses=None)
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
-        result = await ssh_write_remote_file(
-            ctx, '/var/log/notes', 'more', session.session_id, append=True
-        )
+        result = await ssh_write_remote_file(ctx, '/var/log/notes', 'more', append=True)
         assert 'Appended' in result
         session._sftp.open.assert_called_once_with('/var/log/notes', 'a')
 
 
 class TestStructuredResults:
     @pytest.mark.asyncio
-    async def test_execute_returns_exec_result_model(self):
+    async def test_execute_returns_exec_result_model(self, monkeypatch):
         from mcp_remote_ssh.server.execute import ssh_execute
 
         session = _sftp_session()
+        bind_session(monkeypatch, session)
         out = MagicMock()
         out.read.return_value = b'hello\n'
         out.channel.recv_exit_status.return_value = 0
         err = MagicMock()
         err.read.return_value = b''
         session.client.exec_command.return_value = (MagicMock(), out, err)
-        ctx = MagicMock()
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
 
-        result = await ssh_execute(ctx, 'echo hello', session.session_id)
+        result = await ssh_execute(MagicMock(), 'echo hello')
         assert isinstance(result, ExecResult)
         assert result.stdout == 'hello\n'
         assert result.exit_code == 0
@@ -240,17 +236,14 @@ class TestStructuredResults:
 
 class TestShellWaitProgress:
     @pytest.mark.asyncio
-    async def test_unbound_progress_noops(self):
+    async def test_unbound_progress_noops(self, monkeypatch):
         """Direct calls (no FastMCP DI) must not crash on progress reporting."""
         session = _sftp_session()
+        bind_session(monkeypatch, session)
         channel = MagicMock()
         channel.closed = False
         session._shell_channel = channel
         session.shell_read_buffer = MagicMock(return_value='build finished\n$ ')
-        ctx = MagicMock()
-        ctx.request_context.lifespan_context.sessions.get.return_value = session
 
-        result = await ssh_shell_wait(
-            ctx, session.session_id, pattern='$ ', timeout=5, poll_interval=0.01
-        )
+        result = await ssh_shell_wait(MagicMock(), pattern='$ ', timeout=5, poll_interval=0.01)
         assert '$ ' in result

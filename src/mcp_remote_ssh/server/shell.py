@@ -15,7 +15,6 @@ from mcp_remote_ssh.server.helpers import (
     TASKS_AVAILABLE,
     get_connected_session,
     get_shell_session,
-    inject_secrets_into_shell,
     run_sync,
 )
 
@@ -23,7 +22,6 @@ from mcp_remote_ssh.server.helpers import (
 @mcp.tool(annotations=MUTATING)
 async def ssh_shell_open(
     ctx: Context,
-    session_id: str | None = None,
     term: str = 'xterm',
     width: int = 200,
     height: int = 50,
@@ -33,12 +31,8 @@ async def ssh_shell_open(
     across multiple send/read calls. Ideal for screen/tmux, long builds, etc.
 
     If a shell is already open, this is a no-op (returns existing shell info).
-    If secrets have been loaded via ssh_load_env_file, they are automatically
-    injected into the new shell.
 
     Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to log in from X-SSH-* request headers.
         term: Terminal type (default: xterm).
         width: Terminal width in columns (default: 200).
         height: Terminal height in rows (default: 50).
@@ -46,14 +40,10 @@ async def ssh_shell_open(
     Returns:
         Confirmation that the shell is open.
     """
-    session = await get_connected_session(ctx, session_id)
+    session = await get_connected_session(ctx)
 
     await run_sync(session.shell_open, term=term, width=width, height=height)
     await asyncio.sleep(0.5)
-
-    # If secrets were loaded before shell_open, inject them now
-    if session._secrets:
-        await inject_secrets_into_shell(session)
 
     initial = await run_sync(session.shell_read_buffer, lines=20)
     logger.info(f'[{session.session_id}] Interactive shell opened')
@@ -64,7 +54,6 @@ async def ssh_shell_open(
 async def ssh_shell_send(
     ctx: Context,
     data: str,
-    session_id: str | None = None,
     press_enter: bool = True,
     wait: float = 1.0,
     read_lines: int = 100,
@@ -73,8 +62,6 @@ async def ssh_shell_send(
     and waits briefly to capture output.
 
     Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to log in from X-SSH-* request headers.
         data: Text to send to the shell.
         press_enter: Whether to append a newline after the text (default: True).
         wait: Seconds to wait for output after sending (default: 1.0).
@@ -83,7 +70,7 @@ async def ssh_shell_send(
     Returns:
         Recent shell output (tail of buffer).
     """
-    session = await get_shell_session(ctx, session_id)
+    session = await get_shell_session(ctx)
 
     payload = data + '\n' if press_enter else data
     await run_sync(session.shell_send, payload)
@@ -98,21 +85,18 @@ async def ssh_shell_send(
 @mcp.tool(annotations=READ_ONLY)
 async def ssh_shell_read(
     ctx: Context,
-    session_id: str | None = None,
     lines: int = 100,
 ) -> str:
     """Read the current content of the interactive shell buffer. Use this to
     poll for output from long-running commands without sending anything.
 
     Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to log in from X-SSH-* request headers.
         lines: Number of tail lines to return (default: 100).
 
     Returns:
         Recent shell output (tail of buffer).
     """
-    session = await get_shell_session(ctx, session_id)
+    session = await get_shell_session(ctx)
 
     output = await run_sync(session.shell_read_buffer, lines=lines)
     return session.redact(output)
@@ -122,21 +106,18 @@ async def ssh_shell_read(
 async def ssh_shell_send_control(
     ctx: Context,
     key: str,
-    session_id: str | None = None,
 ) -> str:
     """Send a control character to the interactive shell. Common keys:
     "c" for Ctrl+C (interrupt), "d" for Ctrl+D (EOF), "z" for Ctrl+Z (suspend),
     "l" for Ctrl+L (clear screen), "a" for Ctrl+A (screen prefix).
 
     Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to log in from X-SSH-* request headers.
         key: Single letter for the control key (e.g. "c" sends Ctrl+C).
 
     Returns:
         Confirmation and recent shell output.
     """
-    session = await get_shell_session(ctx, session_id)
+    session = await get_shell_session(ctx)
 
     if len(key) != 1 or not key.isalpha():
         msg = f'key must be a single letter (a-z), got: {key!r}'
@@ -153,7 +134,6 @@ async def ssh_shell_send_control(
 @mcp.tool(annotations=READ_ONLY, task=TASKS_AVAILABLE)
 async def ssh_shell_wait(
     ctx: Context,
-    session_id: str | None = None,
     pattern: str = '',
     timeout: int = 300,
     poll_interval: float = 2.0,
@@ -169,9 +149,8 @@ async def ssh_shell_wait(
     this tool may run as a background task instead of blocking the call.
 
     Args:
-        session_id: The session ID returned by ssh_connect. Omit on HTTP
-            transports to log in from X-SSH-* request headers.
-        pattern: Text pattern to wait for (e.g. a shell prompt like "$ " or "# "). If empty, waits for output to stabilize.
+        pattern: Text pattern to wait for (e.g. a shell prompt like "$ ").
+            If empty, waits for output to stabilize.
         timeout: Maximum seconds to wait (default: 300).
         poll_interval: Seconds between polls (default: 2.0).
         lines: Number of tail lines to return (default: 100).
@@ -179,7 +158,7 @@ async def ssh_shell_wait(
     Returns:
         Shell output when the pattern is found or output stabilizes.
     """
-    session = await get_shell_session(ctx, session_id)
+    session = await get_shell_session(ctx)
     # Floors: a zero poll_interval would busy-loop the shell through the
     # executor; a zero timeout degenerates the wait entirely.
     poll_interval = max(float(poll_interval), 0.1)
@@ -192,7 +171,7 @@ async def ssh_shell_wait(
     async def _report(cycle: int, total_cycles: int) -> None:
         if bound:
             await progress.set_message(
-                f"waiting for {'pattern ' + pattern if pattern else 'stable output'} "
+                f'waiting for {"pattern " + pattern if pattern else "stable output"} '
                 f'({cycle}/{total_cycles} cycles, {int(time.monotonic() - start)}s elapsed)'
             )
             await progress.increment()

@@ -1,30 +1,17 @@
 from __future__ import annotations
 
-import pytest
 
+def bind_session(monkeypatch, session):
+    """Make tool calls use ``session`` instead of opening a header login."""
 
-@pytest.fixture
-def env_file_content():
-    """Sample .env file content for testing."""
-    return (
-        '# Database config\n'
-        'DB_HOST=localhost\n'
-        'DB_PASSWORD=super_secret_123\n'
-        'API_TOKEN="bearer_token_abc789"\n'
-        "SECRET_KEY='single_quoted_value'\n"
-        '\n'
-        '# Empty and comment lines should be skipped\n'
-        'export EXPORTED_VAR=exported_value\n'
-    )
+    async def fake_resolve(ctx):
+        session.touch()
+        return session
 
+    async def fake_existing(ctx):
+        session.touch()
+        return session
 
-@pytest.fixture
-def parsed_secrets():
-    """Expected parsed secrets from the sample env file."""
-    return {
-        'DB_HOST': 'localhost',
-        'DB_PASSWORD': 'super_secret_123',
-        'API_TOKEN': 'bearer_token_abc789',
-        'SECRET_KEY': 'single_quoted_value',
-        'EXPORTED_VAR': 'exported_value',
-    }
+    monkeypatch.setattr('mcp_remote_ssh.server.helpers.resolve_session', fake_resolve)
+    monkeypatch.setattr('mcp_remote_ssh.server.connection.resolve_existing_session', fake_existing)
+    return session

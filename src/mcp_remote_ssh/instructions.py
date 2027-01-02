@@ -4,18 +4,16 @@
 USAGE_INSTRUCTIONS = """\
 # Remote SSH usage
 
-You have full SSH access to remote hosts through session-based tools.
+You have SSH access to the remote host configured by the operator. Login
+credentials live only in the MCP client's HTTP headers (`X-SSH-Host`,
+`X-SSH-User`, and `X-SSH-Password` or `X-SSH-Private-Key`). Never ask the
+user to paste passwords, keys, or passphrases into the chat or into tool
+arguments. Never try to read, print, or reconstruct those header values.
 
 ## Session lifecycle
-1. `ssh_connect(host, username, ...)` returns a `session_id` used by every
-   other tool. Pass `record=True` when an audit trail of your actions matters.
-   On HTTP transports the operator may instead put SSH login in request
-   headers (`X-SSH-Host`, `X-SSH-User`, and `X-SSH-Password` or
-   `X-SSH-Private-Key`). In that setup omit `session_id` on later tools;
-   never ask the user to paste passwords or keys into tool arguments.
-2. Do your work.
-3. `ssh_close_session(session_id)` when finished -- it kills anything still
-   running in the session, so save transcripts first.
+The first tool call opens (or reuses) the SSH connection from the current
+request headers. Call `ssh_close_session` when finished -- it kills anything
+still running in that connection.
 
 ## Choosing execution style
 - `ssh_execute`: one-shot commands, returns `{stdout, stderr, exit_code}`.
@@ -28,29 +26,18 @@ You have full SSH access to remote hosts through session-based tools.
   `ssh_shell_wait(pattern=...)` for long-running commands instead of sleeping.
 - `ssh_shell_send_control(key="c")` interrupts a running shell command.
 
-## Privileged and secret material
-- `ssh_load_env_file` loads secrets from a LOCAL file on the MCP host into
-  the session. Values are exported remotely and scrubbed ('***') from all
-  tool output -- you will never see them, by design. Reference them as
-  $VAR in commands. Do not attempt to print, encode, or exfiltrate them.
-- `ssh_sudo_execute(command, sudo_password=...)` when sudo needs a password;
-  leave it empty for passwordless sudo.
-
-## Files and tunnels
-- `ssh_upload_file` / `ssh_download_file` / `ssh_read_remote_file` /
-  `ssh_write_remote_file` / `ssh_list_remote_dir` for file operations.
-- `ssh_forward_port(remote_port, ...)` tunnels a remote port to local
-  127.0.0.1; returns the local port when you pass `local_port=0`.
+## Files
+- `ssh_read_remote_file` / `ssh_write_remote_file` / `ssh_list_remote_dir`
+  for text file operations on the remote host.
 
 ## Host keys
-Connections verify host keys trust-on-first-use. For reimaged lab machines
-(Beaker, CI) whose keys change on every provision, connect with
-`host_key_policy='ignore'`.
+Connections verify host keys trust-on-first-use unless the operator set
+`MCP_REMOTE_SSH_HOST_KEY_POLICY=strict`.
 
 ## Good practice
 - Prefer `ssh_execute` over shells for anything scriptable -- structured
   output is more reliable to parse than shell screen output.
-- Check `ssh_list_sessions` if you lose track of your sessions.
-- Errors raise with actionable messages: unknown session IDs list active
-  ones; a disconnected session tells you to reconnect.
+- Errors raise with actionable messages. Missing headers mean the operator
+  must set `X-SSH-*` on the MCP client; do not ask the user to type secrets
+  into the conversation.
 """

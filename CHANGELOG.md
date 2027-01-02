@@ -2,14 +2,22 @@
 
 ## Unreleased
 
+### Breaking
+
+- **HTTP-only gateway** — stdio transport is removed. Default transport is `streamable-http`; `sse` remains available
+- **Header-only SSH login** — `ssh_connect` and `ssh_list_sessions` are removed. Every tool binds to the current request's `X-SSH-*` headers. Tools no longer accept `session_id`
+- **Required `API_TOKEN`** — HTTP transports refuse to start unless `API_TOKEN` is set
+- **Removed tools** — `ssh_sudo_execute`, `ssh_upload_file`, `ssh_download_file`, env-file secret tools, transcript tools, and port forwarding
+
 ### Features
 
-- **Header-based SSH login on HTTP transports** — when `session_id` is omitted, streamable-http / sse tools log in from `X-SSH-Host`, `X-SSH-Port`, `X-SSH-User`, and `X-SSH-Password` or base64 `X-SSH-Private-Key` (optional `X-SSH-Passphrase`). Missing headers fail immediately with no fallback. Connections are reused per MCP client scope + credential hash. Header secrets are redacted from tool output and never logged
-- **Optional `API_TOKEN` bearer auth** — when set, every HTTP request must send `Authorization: Bearer <API_TOKEN>` (constant-time compare) or receive 401. Unset keeps the previous unauthenticated HTTP behaviour. The token is not mapped to SSH accounts. Non-loopback binds still require `--expose`
+- **Shared-gateway isolation** — session lookup errors no longer list other clients' session ids; idle sessions are reaped (`MCP_REMOTE_SSH_IDLE_TTL`, default 1800s)
+- **Optional host allowlist** — `MCP_REMOTE_SSH_ALLOWED_HOSTS` refuses header logins to hosts outside the list
+- **Operator-managed host keys** — `MCP_REMOTE_SSH_KNOWN_HOSTS` and `MCP_REMOTE_SSH_HOST_KEY_POLICY` (`tofu` or `strict`)
 
 ### Notes
 
-- Docker Compose files (`docker-compose.yml`, `.env.example`) run the HTTP server locally; `.env`, `keys/`, and `data/` are gitignored
+- Docker Compose files (`docker-compose.yml`, `.env.example`) run the HTTP server locally; `.env` and `data/` are gitignored. `API_TOKEN` must be non-empty
 
 ## 0.5.1 (2026-12-04)
 

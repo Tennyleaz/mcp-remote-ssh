@@ -16,9 +16,11 @@ services:
       - "${HOST_BIND:-127.0.0.1}:${HOST_PORT:-9810}:${MCP_PORT:-9810}"
     environment:
       TZ: ${TZ:-Asia/Taipei}
-      API_TOKEN: ${API_TOKEN:-}
+      API_TOKEN: ${API_TOKEN:?API_TOKEN must be set}
+      MCP_REMOTE_SSH_IDLE_TTL: ${MCP_REMOTE_SSH_IDLE_TTL:-1800}
+      MCP_REMOTE_SSH_HOST_KEY_POLICY: ${MCP_REMOTE_SSH_HOST_KEY_POLICY:-tofu}
+      MCP_REMOTE_SSH_ALLOWED_HOSTS: ${MCP_REMOTE_SSH_ALLOWED_HOSTS:-}
     volumes:
-      - ${SSH_KEYS_DIR:-./keys}:/keys:ro
       - known_hosts:/root/.ssh
       - ${DATA_DIR:-./data}:/data
 volumes:

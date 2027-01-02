@@ -22,7 +22,11 @@ _LOOPBACK_HOSTS = {'127.0.0.1', 'localhost', '::1'}
 
 
 @click.command()
-@click.option('--transport', type=click.Choice(['stdio', 'sse', 'streamable-http']), default='stdio')
+@click.option(
+    '--transport',
+    type=click.Choice(['sse', 'streamable-http']),
+    default='streamable-http',
+)
 @click.option('--host', default='127.0.0.1', help='Bind host for SSE / Streamable HTTP (default: loopback only)')
 @click.option('--port', default=9810, help='Port to listen on for SSE or Streamable HTTP transport')
 @click.option(
@@ -42,34 +46,32 @@ def main(
 ) -> None:
     from mcp_remote_ssh.server import mcp
 
-    if transport == 'stdio':
-        asyncio.run(mcp.run_async(transport=transport))
-    elif transport in ('sse', 'streamable-http'):
-        # Keep --expose required for non-loopback binds even when API_TOKEN is
-        # set: the token is a single shared secret, SSH passwords/keys ride in
-        # request headers, and plaintext HTTP still leaks both if the port is
-        # reachable. API_TOKEN authenticates callers; it does not make a public
-        # bind safe on its own.
-        if host not in _LOOPBACK_HOSTS and not expose:
-            auth_note = (
-                'API_TOKEN is set, but a shared bearer token does not replace TLS or network isolation'
-                if get_api_token()
-                else 'this server executes arbitrary commands and has no auth'
-            )
-            msg = (
-                f'Refusing to bind {host} on the {transport} transport: {auth_note}. '
-                'Pass --expose to accept network exposure, or bind a loopback host.'
-            )
-            raise click.UsageError(msg)
-        middleware = http_middleware_for_api_token()
-        asyncio.run(
-            mcp.run_async(
-                transport=transport,
-                host=host,
-                port=port,
-                middleware=middleware or None,
-            )
+    if not get_api_token():
+        msg = 'API_TOKEN must be set. HTTP transports refuse to start without a bearer token.'
+        raise click.UsageError(msg)
+
+    # Keep --expose required for non-loopback binds even when API_TOKEN is
+    # set: the token is a single shared secret, SSH passwords/keys ride in
+    # request headers, and plaintext HTTP still leaks both if the port is
+    # reachable. API_TOKEN authenticates callers; it does not make a public
+    # bind safe on its own.
+    if host not in _LOOPBACK_HOSTS and not expose:
+        msg = (
+            f'Refusing to bind {host} on the {transport} transport: '
+            'API_TOKEN is set, but a shared bearer token does not replace TLS or network isolation. '
+            'Pass --expose to accept network exposure, or bind a loopback host.'
         )
+        raise click.UsageError(msg)
+
+    middleware = http_middleware_for_api_token()
+    asyncio.run(
+        mcp.run_async(
+            transport=transport,
+            host=host,
+            port=port,
+            middleware=middleware,
+        )
+    )
 
 
 if __name__ == '__main__':

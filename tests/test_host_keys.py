@@ -1,24 +1,16 @@
-"""Tests for host key verification policies in ssh_connect."""
+"""Tests for host key verification policies."""
 
 from __future__ import annotations
 
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import paramiko
 import pytest
 
-from mcp_remote_ssh.server.connection import _apply_host_key_policy, ssh_connect
+from mcp_remote_ssh.server.connection import _apply_host_key_policy, open_ssh_session
 
 
 class TestApplyHostKeyPolicy:
-    def test_ignore_uses_autoadd_without_file(self, tmp_path):
-        client = MagicMock(spec=paramiko.SSHClient)
-        _apply_host_key_policy(client, 'ignore', tmp_path / 'kh')
-        policy = client.set_missing_host_key_policy.call_args[0][0]
-        assert isinstance(policy, paramiko.AutoAddPolicy)
-        client.load_host_keys.assert_not_called()
-        assert not (tmp_path / 'kh').exists()
-
     def test_strict_loads_known_hosts_and_rejects_unknown(self, tmp_path):
         client = MagicMock(spec=paramiko.SSHClient)
         _apply_host_key_policy(client, 'strict', tmp_path / 'kh')
@@ -59,42 +51,40 @@ class TestApplyHostKeyPolicy:
         assert 'ecdsa-sha2-nistp256' in content
 
 
-class TestSshConnectPolicy:
-    @pytest.fixture
-    def store(self):
-        store = MagicMock()
-        store.add = AsyncMock()
-        return store
-
-    @pytest.fixture
-    def mock_ctx(self, store, monkeypatch):
-        monkeypatch.setattr('mcp_remote_ssh.server.connection.get_store', lambda ctx: store)
-        return MagicMock()
-
+class TestOpenSshSessionPolicy:
     def _disable_connect(self, monkeypatch):
         monkeypatch.setattr(paramiko.SSHClient, 'connect', lambda self, **kw: None)
 
     @pytest.mark.asyncio
-    async def test_invalid_policy_rejected_before_connect(self, mock_ctx, monkeypatch):
+    async def test_invalid_policy_rejected_before_connect(self, monkeypatch):
         calls = []
         monkeypatch.setattr(paramiko.SSHClient, 'connect', lambda self, **kw: calls.append(kw))
         with pytest.raises(ValueError, match='host_key_policy'):
-            await ssh_connect(mock_ctx, 'h', host_key_policy='yolo')
+            await open_ssh_session(host='h', username='root', password='x', host_key_policy='yolo')
         assert calls == []
 
     @pytest.mark.asyncio
-    async def test_default_policy_is_tofu(self, mock_ctx, monkeypatch, tmp_path):
+    async def test_default_policy_is_tofu(self, monkeypatch, tmp_path):
         self._disable_connect(monkeypatch)
         loaded = []
         monkeypatch.setattr(paramiko.SSHClient, 'load_host_keys', lambda self, p: loaded.append(p))
         monkeypatch.setattr(paramiko.SSHClient, 'set_missing_host_key_policy', lambda self, p: None)
-        await ssh_connect(mock_ctx, 'h', known_hosts_path=str(tmp_path / 'kh'))
+        await open_ssh_session(
+            host='h',
+            username='root',
+            password='x',
+            known_hosts_path=str(tmp_path / 'kh'),
+        )
         assert loaded == [str(tmp_path / 'kh')]
 
     @pytest.mark.asyncio
-    async def test_ignore_policy_skips_known_hosts(self, mock_ctx, monkeypatch, tmp_path):
+    async def test_ignore_policy_is_rejected(self, monkeypatch, tmp_path):
         self._disable_connect(monkeypatch)
-        loaded = []
-        monkeypatch.setattr(paramiko.SSHClient, 'load_host_keys', lambda self, p: loaded.append(p))
-        await ssh_connect(mock_ctx, 'h', host_key_policy='ignore', known_hosts_path=str(tmp_path / 'kh'))
-        assert loaded == []
+        with pytest.raises(ValueError, match='host_key_policy'):
+            await open_ssh_session(
+                host='h',
+                username='root',
+                password='x',
+                host_key_policy='ignore',
+                known_hosts_path=str(tmp_path / 'kh'),
+            )
